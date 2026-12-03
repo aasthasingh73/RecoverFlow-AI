@@ -90,7 +90,8 @@ def test_recovery_foreign_key_rejects_missing_investigation(session):
 
 
 def test_database_rejects_invalid_status(session):
-    session.add(Job(name="synthetic-invalid-status", status="unsupported"))
+    # Fit VARCHAR(9) so PostgreSQL reaches the status CHECK constraint.
+    session.add(Job(name="synthetic-invalid-status", status="invalid"))
     with pytest.raises(IntegrityError):
         session.commit()
     session.rollback()
