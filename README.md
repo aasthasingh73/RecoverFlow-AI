@@ -136,3 +136,286 @@ python -m pytest -q --postgres
 ```
 
 Use your configured role and port in `TEST_DATABASE_URL`. Each test creates a unique `test_<uuid>` schema and drops only that schema in teardown. `--postgres` fails if the connection variable is missing or unavailable; it never silently substitutes SQLite. If the test database already exists, skip `createdb`.
+
+## Task 2A: read-only Python investigation tools
+
+`app.tools` provides plain Python functions, with no LLM, worker, or recovery
+execution. Existing API behavior, database tables and incident fixtures are unchanged.
+
+```python
+from uuid import UUID
+from sqlalchemy.orm import Session
+from app.tools import get_job_metadata, search_job_logs, get_matching_runbooks
+
+# Supply an existing configured SQLAlchemy engine. No init-db or seed is implicit.
+with Session(engine) as session:
+    job_id = UUID("00000000-0000-4000-8000-000000000001")
+    metadata = get_job_metadata(job_id, session=session)
+    evidence = search_job_logs(job_id, "stale", session=session, limit=10, context=1)
+    policies = get_matching_runbooks(error_code=metadata["failure_details"]["error_code"])
+```
+
+- `get_job_metadata` returns ID, name, status, ISO timestamps and failure details,
+  excluding logs. It works for all existing job statuses. `scheduler_metadata` is
+  explicitly `None`: Task 1 has no scheduler metadata fields, so the tool does not
+  invent deadlines, dependencies, heartbeats or parking reasons.
+- `search_job_logs` performs literal, case-insensitive substring matching across
+  each entry's structured JSON keys and values, in stored array order. Blank or
+  over-500-character queries are rejected. A hit contains `match`, `before` and
+  `after`; each reference includes a **1-based array line**, `event_id` (the stored
+  log `id`, or `None`) and the original structured `entry`. Lines refer to the
+  current stored snapshot, not a source file. Context entries need not match.
+  Defaults return 10 hits with one surrounding entry on either side. `limit` is
+  1–50, `context` is 0–10 per side, and `offset` is a hit offset from 0–1,000,000.
+  `total_matches` and `next_offset` support paging. Overlapping windows may repeat
+  references. Irrelevant queries return an empty match list. No query returns all
+  logs implicitly. Bounds cover entry counts, not bytes or database memory: the
+  existing JSON column must still be loaded and scanned. Large individual entries
+  and concurrent log edits need a future storage/snapshot design.
+- `get_matching_runbooks` requires an exact `error_code` or `runbook_id`, with an
+  optional positive `version`. Multiple selectors combine with AND. Results are
+  ordered by ID/version and retain the full catalog policy: error codes, permitted
+  actions, scope, evidence preconditions, verification and escalation rules.
+  Unknown codes/IDs/versions return `[]`; callers must escalate unmatched cases.
+  There is no inferred fallback or authorization. Policies specify required
+  evidence; actual job evidence comes from metadata and referenced log entries.
+  The catalog currently has one version per ID; without a version selector, every
+  matching stored version is returned rather than silently choosing a policy.
+
+Database tools require a caller-owned `session`, suppress autoflush, issue only
+SELECTs and never commit or roll back. Reads reflect persisted values rather than
+pending ORM edits. Return values are detached JSON-compatible dictionaries/lists;
+mutating them does not update database objects. Missing jobs raise
+`JobNotFoundError` (`LookupError`); malformed IDs and invalid options raise
+`ValueError`. Database and catalog validation errors propagate to the caller.
+Use a dedicated read-only database role/session when database-enforced access
+control is needed. These functions are not a security boundary around a writable
+caller-owned session. No fixture `expected_resolution` is exposed by the tools.
+
+### Future job states: assessment, no schema changes in Task 2A
+
+The current status enum supports `pending`, `running`, `succeeded`, `failed`;
+`POST /investigations` intentionally still accepts only failed jobs. Retrieval
+works for all four states without relaxing that rule. The failure-only incident
+fixtures remain test inputs, not the general job-state model.
+
+The smallest proposed extension is nullable structured scheduler metadata on
+`Job`, validated at ingestion, with a scheduler/source identifier, original
+scheduler state, observed-at time, fail-after deadline, last heartbeat/progress,
+upstream dependency/archive evidence and parking/manual-stage reason as applicable.
+Preserve external evidence and timestamps; absence of an archive alone does not
+prove failure, and `updated_at` is not a worker heartbeat. A pricing/model failure
+can use existing `failed` plus a specific error code and an escalation-only runbook.
+No such runbook is added without concrete evidence and policy requirements.
+
+`stale` is preferably a derived condition on a pending/running job based on an
+explicit deadline or heartbeat policy and a supplied observation time. Waiting
+for an archive and deliberate manual-stage parking must be distinguishable from
+failure. Initially record those scheduler states in metadata; if they need to be
+first-class lifecycle states, add `waiting`/`parked` to `JobStatus` with a migration
+of the existing database CHECK constraint. Do not reinterpret old statuses.
+
+Before admitting non-failed investigations, introduce and test an explicit
+eligibility policy (expired fail-after deadline, overdue dependency, intentional
+parking, etc.) with timestamped evidence and an investigation trigger/reason.
+Keep normal waiting and intentional parking ineligible by default. Read access,
+investigation eligibility and recovery authorization must remain separate.
+Changing that policy or schema is deferred; no deadline evaluator, state
+transition, unpark/cancel action, retry or automatic escalation runs in Task 2A.
+
+## Task 2B: semantic retrieval and preliminary LLM investigation
+
+This opt-in CLI path uses OpenRouter chat completions through the compatible OpenAI SDK,
+with local Sentence Transformers embeddings. It does not call OpenAI’s API. API startup and
+Task 1/2A endpoints remain unchanged; they do not initialize an LLM or incur API
+charges. No job state, recovery attempt, final report or investigation status is
+changed by the agent. Only the existing investigation's `findings` list is
+appended after output validation. The caller's transaction commits that append.
+
+### Configuration and a controlled real-model smoke test
+
+```bash
+uv sync --locked --extra dev
+```
+
+Set `OPENROUTER_API_KEY` in the repository-root `.env` or environment; never commit it.
+Do not put the key in `.venv/.gitignore` or other generated files. `OPENAI_API_KEY`
+is neither required nor used. Chat requests are explicitly pinned to
+`https://openrouter.ai/api/v1`, regardless of `OPENAI_BASE_URL`. Keep
+`DATABASE_URL` pointed at your intended development/test PostgreSQL database.
+Configuration defaults, also shown in `.env.example`:
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `LLM_MODEL` | `nvidia/nemotron-3.5-super-vl:free` | Free OpenRouter model with tools, tool choice and structured outputs |
+| `EMBEDDING_MODEL` | `sentence-transformers/all-MiniLM-L6-v2` | Local CPU model for documents and queries |
+| `EMBEDDING_MODEL_CACHE_DIR` | `.cache/sentence-transformers` | Ignored downloaded model weights |
+| `EMBEDDING_LOCAL_FILES_ONLY` | `false` | Allow initial download; cached weights are preferred even when false |
+| `LLM_TIMEOUT_SECONDS` | `30` | Per-request timeout; automatic SDK retries disabled |
+| `INVESTIGATION_TIMEOUT_SECONDS` | `180` | Overall investigation request/time budget |
+| `EMBEDDING_CACHE_DIR` | `.cache/runbook-embeddings` | Ignored local document-vector cache |
+| `RAG_MIN_SIMILARITY` | `0.3` | Minimum cosine similarity; configurable, not calibrated yet |
+
+Use an **existing investigation UUID**. If needed, create a pending investigation
+through the existing `POST /investigations` endpoint for a seeded synthetic failed
+job, then take its returned ID. The CLI never seeds data or creates investigations:
+
+```bash
+uv run python -m app.cli investigate <existing-investigation-uuid>
+```
+
+For one controlled smoke test, use synthetic scenario A in a development database
+and run that command once. Read `GET /investigations/<id>` afterward and check:
+
+- A new `preliminary_llm_diagnosis` finding contains validated `result`, model and
+  embedding model, threshold, token usage, tool trace/count, and bounded evidence sources.
+- `result` has a diagnosis, exact proposed action ID or `ESCALATE`, runbook
+  ID/version (nullable together), evidence references, uncertainty and next steps.
+- Every citation refers to a retrieved metadata field, current log entry or
+  versioned runbook section. No future fixture outcome is used.
+- `execution_authorized` is false, existing findings remain, status stays pending,
+  and job/recovery/final-report data remains unchanged. ESCALATE is a proposal;
+  it does not change the investigation lifecycle or dispatch a notification.
+
+Real runs send selected job metadata, bounded log evidence and retrieved runbook
+sections to OpenRouter and its model provider. Embedding inference happens locally;
+no text is sent to an embedding API. The configured free model and its active
+NVIDIA endpoint were checked against OpenRouter's public model/endpoints catalog
+on December 4, 2026: prompt/completion pricing was zero, with tools, tool choice,
+response format and structured outputs supported. The request requires supported
+parameters and zero-priced routing, so it will fail rather than silently use a
+paid endpoint. No automatic paid/model fallback is configured. Model availability,
+rate limits and capabilities can change; choose another compatible free model with
+`LLM_MODEL` if needed. Reasoning is explicitly disabled to preserve the 2,000-token
+response budget. Parallel calls are rejected by the agent; the unsupported
+`parallel_tool_calls` request parameter is omitted for this provider.
+
+See the [selected model](https://openrouter.ai/nvidia/nemotron-3.5-super-vl:free),
+[OpenRouter tool calling](https://openrouter.ai/docs/guides/features/tool-calling)
+and [structured outputs](https://openrouter.ai/docs/guides/features/structured-outputs).
+The provider's free endpoint has its own data-use terms; use synthetic incidents
+for the smoke test.
+
+`app/embeddings.py` lazily loads MiniLM on CPU with remote code disabled and
+safetensors weights. The first load downloads the model once into the ignored
+cache; later processes use cached files without Hub requests. CLI startup warms
+the local model before the bounded investigation deadline starts. You can warm it
+without an OpenRouter key:
+
+```bash
+uv run python -c 'from app.embeddings import LocalEmbeddings; LocalEmbeddings().load()'
+```
+
+After download, set `EMBEDDING_LOCAL_FILES_ONLY=true` for strict offline loading.
+MiniLM produces 384-dimensional normalized vectors, with a 256-token input limit;
+the current runbook sections fit that limit. The cosine index and content/model/
+runbook-version cache keys are unchanged. Local embeddings incur no embedding API
+charges. Provider `embedding_tokens` remains zero (not a count of local tokenizer
+work). Usage records retain chat prompt/completion tokens and provider-reported
+`cost_usd` when supplied. Free-provider capacity and output quality are not
+guaranteed. Ordinary tests use mocks and make no paid API calls.
+
+### Retrieval, bounds and validation
+
+`app/rag.py` converts each runbook into an overview/escalation section and an
+individual section for each permitted action, including scope, evidence
+preconditions, limits, verification and failure behavior. Every section retains
+runbook ID, version, section name and exact source text. Source references look
+like `stale-workspace-lock@1:action-0`. Unit-normalized vectors are ranked by cosine
+similarity with deterministic reference ordering for ties and a minimum score.
+Document cache keys include embedding model and complete source content, so edits
+and model changes invalidate affected vectors. Writes are atomic; corrupt cache
+entries are regenerated. Vectors with invalid values, zero norm or mismatched
+dimensions are rejected. Delete the ignored cache directory to force a rebuild.
+There is no vector database and no query embedding persistence.
+
+`app/investigator.py` exposes three model-callable tools: `get_job_metadata`,
+`search_job_logs` (both reuse `app/tools.py`) and `search_runbooks_semantic`.
+The tool closures bind the investigation's job ID so the model cannot read another
+job by supplying its ID. Semantic retrieval is distinct from the unchanged exact
+`app.tools.get_matching_runbooks` function.
+
+The loop allows **at most six total tool calls and seven chat requests**, with
+parallel calls rejected. Invalid tool arguments consume budget;
+there is no unbounded retry/correction loop. All three retrieval tools must
+succeed before a final answer can be accepted. Until they do, the next required
+source is the only offered tool and OpenRouter tool choice is required, enforcing
+serial metadata → logs → semantic retrieval before allowing a final answer. Agent log searches are capped at
+10 hits and two surrounding events per side; semantic searches at three sections.
+Each tool response is capped at 20,000 characters, and each chat response at 2,000
+completion tokens. Oversized results produce a safe tool error and never enter
+the model context. The existing JSON log column is still loaded/scanned locally.
+Request timeouts are shortened to the remaining overall budget, and the deadline
+is checked between operations. This is not process-level cancellation of local
+CPU/database operations.
+
+Pydantic validates the strict output schema. Citations must match the tool evidence
+ledger; stored metadata/logs and catalog text are checked again before persistence.
+A PostgreSQL row lock serializes findings appends at save time and protects job
+snapshot validation through commit. SQLite has different concurrency semantics;
+these tests establish functional parity, not multi-writer concurrency guarantees.
+A non-ESCALATE proposal must name a retrieved runbook version and an exact action
+matching the job's persisted error code; it also requires a failed job. Preconditions
+are **not** evaluated or authorized by this agent. Any proposed action still needs
+an independent evidence/authorization gate before a future executor can use it.
+Semantic similarity alone can never satisfy that gate.
+
+Source text is treated as untrusted data in the system prompt. Citation checks
+prove source existence and snapshot consistency, not that the model's reasoning
+is correct or that evidence logically supports every sentence. Human review is
+required. Unknown queries may yield no semantic matches; the model must propose
+ESCALATE rather than invent a runbook. Refusals, truncation, provider failures,
+invalid citations, changed evidence and budget exhaustion fail without saving
+partial findings. Provider exception text is suppressed in CLI output.
+
+### Tests and current verification
+
+```bash
+uv run python -m pytest -q
+# Use a dedicated PostgreSQL test DB and TEST_DATABASE_URL as described above:
+uv run python -m pytest -q --postgres
+```
+
+Ordinary tests inject deterministic semantic vectors and scripted model messages;
+an HTTP mock also exercises the real SDK request/response serialization. Tests
+cover paraphrased retrieval, no matches, source/version fidelity, cache reuse and
+invalidation, invalid vectors, bounded tool calls, malformed/cross-job arguments,
+wrong or stale evidence, exact-policy proposal checks, failures, timeouts, and CLI
+persistence without recovery side effects. Fake semantic vectors test wiring and
+ranking mechanics; they do not measure real embedding relevance or model accuracy.
+
+Real local embedding smoke tests are opt-in, so ordinary tests never download a
+model. After warming the weights, run these completely offline:
+
+```bash
+RUN_LOCAL_EMBEDDING_TESTS=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 uv run python -m pytest -q
+```
+
+They verify real semantic paraphrases for abandoned workspace locks, malformed
+input and unexplained crashes, plus an unrelated astronomy query with no matches.
+A vague query about a vanished worker can rank the lock policy above the unknown-
+failure policy; semantic scores are relevance hints and exact-policy/evidence
+checks still govern proposals. The threshold is not a calibrated safety decision.
+
+Verification on December 4, 2026: **122 passed on SQLite and 122 passed on
+PostgreSQL 16**, with real offline MiniLM tests enabled. This retains the 114
+regression cases (provider-specific expectations updated for OpenRouter/local
+embeddings) and adds eight checks. Ordinary offline mocked runs pass 118 tests
+and skip the four opt-in real-embedding cases.
+
+A fresh-process live CLI run on the existing pending synthetic scenario A
+succeeded and appended one preliminary finding. It made three successful calls:
+metadata, log search and semantic retrieval. Actual runbook hits were
+`stale-workspace-lock@1:overview` (cosine 0.7221) and
+`stale-workspace-lock@1:action-0` (0.5917). All six citations matched retrieved
+metadata or runbook sources. The literal log query returned no entries; the result
+explicitly reported this gap and the unavailable prior recovery-attempt count.
+The conditional proposed action was `cleanup_workspace_and_retry`, with
+`execution_authorized=false`; no recovery ran. Job data, recovery records,
+investigation lifecycle and final report remained unchanged.
+
+The successful run reported 4,772 prompt tokens, 531 completion tokens, zero remote
+embedding tokens and $0 provider cost. Earlier compatibility attempts were rejected
+for skipped evidence tools or batched calls and saved no findings. Required serial
+tool offering resolved those failures without increasing the six-call limit.
+Credentials were loaded from the ignored local environment and never logged.

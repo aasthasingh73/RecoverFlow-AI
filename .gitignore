@@ -26,3 +26,5 @@ dist/
 .tools/
 .uv-cache/
 .python/
+
+.cache/
