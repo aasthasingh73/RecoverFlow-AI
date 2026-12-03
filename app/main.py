@@ -1,0 +1,74 @@
+from contextlib import asynccontextmanager
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import Depends, FastAPI, HTTPException, Response, status
+from sqlalchemy import select, text
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session, selectinload, sessionmaker
+
+from app.config import Settings
+from app.database import get_session, make_engine
+from app.models import Investigation, Job, JobStatus
+from app.schemas import InvestigationCreate, InvestigationRead, JobRead
+
+SessionDep = Annotated[Session, Depends(get_session)]
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    settings = settings or Settings()
+
+    @asynccontextmanager
+    async def lifespan(application: FastAPI):
+        engine = make_engine(str(settings.database_url))
+        application.state.session_factory = sessionmaker(engine, expire_on_commit=False)
+        try:
+            yield
+        finally:
+            engine.dispose()
+
+    application = FastAPI(title=settings.app_name, version="0.1.0", lifespan=lifespan)
+
+    @application.get("/health")
+    def health(session: SessionDep, response: Response) -> dict[str, str]:
+        try:
+            session.execute(text("SELECT 1"))
+        except SQLAlchemyError:
+            response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+            return {"status": "unhealthy", "database": "unavailable"}
+        return {"status": "ok", "database": "ok"}
+
+    @application.get("/jobs/{job_id}", response_model=JobRead)
+    def read_job(job_id: UUID, session: SessionDep) -> Job:
+        job = session.get(Job, job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Job not found")
+        return job
+
+    @application.post(
+        "/investigations", response_model=InvestigationRead, status_code=status.HTTP_201_CREATED,
+    )
+    def create_investigation(payload: InvestigationCreate, session: SessionDep) -> Investigation:
+        job = session.get(Job, payload.job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Job not found")
+        if job.status != JobStatus.FAILED:
+            raise HTTPException(status_code=409, detail="Only failed jobs can be investigated")
+        investigation = Investigation(job_id=job.id)
+        session.add(investigation)
+        session.commit()
+        session.refresh(investigation)
+        return investigation
+
+    @application.get("/investigations/{investigation_id}", response_model=InvestigationRead)
+    def read_investigation(investigation_id: UUID, session: SessionDep) -> Investigation:
+        investigation = session.scalar(
+            select(Investigation)
+            .where(Investigation.id == investigation_id)
+            .options(selectinload(Investigation.recovery_attempts))
+        )
+        if investigation is None:
+            raise HTTPException(status_code=404, detail="Investigation not found")
+        return investigation
+
+    return application

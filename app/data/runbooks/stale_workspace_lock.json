@@ -1,0 +1,27 @@
+{
+  "id": "stale-workspace-lock",
+  "version": 1,
+  "title": "Synthetic stale workspace lock recovery",
+  "error_codes": ["STALE_WORKSPACE_LOCK"],
+  "authorized_actions": [
+    {
+      "id": "cleanup_workspace_and_retry",
+      "scope": "synthetic_job_workspace_only",
+      "max_attempts": 1,
+      "preconditions": [
+        {"field": "job.status", "equals": "failed"},
+        {"field": "job.failure_details.error_code", "equals": "STALE_WORKSPACE_LOCK"},
+        {"field": "job.failure_details.synthetic", "equals": true},
+        {"field": "job.failure_details.stale_lock_confirmed", "equals": true},
+        {"field": "job.failure_details.active_worker_count", "equals": 0},
+        {"field": "job.failure_details.input_validated", "equals": true},
+        {"field": "recovery_attempt_count", "equals": 0}
+      ],
+      "steps": ["remove_stale_workspace_lock", "retry_job_once"],
+      "verification": ["job.status == succeeded", "output.record_count == input.record_count", "output.checksum_valid == true"],
+      "on_failure": "escalate"
+    }
+  ],
+  "on_unmet_preconditions": "escalate",
+  "escalation_reason": "Escalate with log references if any precondition is missing, the single cleanup/retry fails, or output verification fails. Never broaden the cleanup scope or retry again."
+}

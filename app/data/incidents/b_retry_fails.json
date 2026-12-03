@@ -1,0 +1,27 @@
+{
+  "scenario": "B",
+  "description": "Intermittent synthetic stale-lock failure; approved cleanup would succeed but retry would fail with unavailable storage, requiring escalation.",
+  "runbook_id": "stale-workspace-lock",
+  "job": {
+    "id": "00000000-0000-4000-8000-000000000002",
+    "name": "synthetic-b-retry-fails",
+    "status": "failed",
+    "failure_details": {
+      "synthetic": true,
+      "error_code": "STALE_WORKSPACE_LOCK",
+      "message": "A stale lock prevents opening the synthetic workspace; storage diagnostics also show intermittent failures.",
+      "stale_lock_confirmed": true,
+      "active_worker_count": 0,
+      "input_validated": true,
+      "input_record_count": 100,
+      "evidence_log_ids": ["B-002", "B-003", "B-004"]
+    },
+    "logs": [
+      {"id": "B-001", "timestamp": "2026-01-01T01:00:00Z", "level": "INFO", "event": "input_validated", "message": "Synthetic input schema and checksum validated.", "details": {"record_count": 100}},
+      {"id": "B-002", "timestamp": "2026-01-01T01:00:01Z", "level": "WARN", "event": "workspace_inspected", "message": "Stale workspace lock confirmed; no active worker owns it.", "details": {"stale_lock_confirmed": true, "active_worker_count": 0}},
+      {"id": "B-003", "timestamp": "2026-01-01T01:00:02Z", "level": "WARN", "event": "storage_probe", "message": "Synthetic output storage is intermittently unavailable.", "details": {"error_code": "STORAGE_UNAVAILABLE"}},
+      {"id": "B-004", "timestamp": "2026-01-01T01:00:03Z", "level": "ERROR", "event": "job_failed", "message": "Synthetic processing blocked by stale workspace lock.", "details": {"error_code": "STALE_WORKSPACE_LOCK"}}
+    ]
+  },
+  "expected_resolution": {"recovery_permitted": true, "cleanup_succeeds": true, "retry_succeeds": false, "verification_passes": false, "final_status": "escalated"}
+}

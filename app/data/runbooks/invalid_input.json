@@ -1,0 +1,9 @@
+{
+  "id": "invalid-input",
+  "version": 1,
+  "title": "Synthetic input schema violation: automated recovery prohibited",
+  "error_codes": ["INPUT_SCHEMA_INVALID"],
+  "authorized_actions": [],
+  "on_unmet_preconditions": "escalate",
+  "escalation_reason": "Input violates the required schema. Automated input modification, cleanup and retry are prohibited. Escalate with validation log references for manual correction by the input owner."
+}

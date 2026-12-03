@@ -1,0 +1,26 @@
+{
+  "scenario": "A",
+  "description": "Intermittent synthetic stale-lock failure; approved cleanup/retry would succeed and pass verification.",
+  "runbook_id": "stale-workspace-lock",
+  "job": {
+    "id": "00000000-0000-4000-8000-000000000001",
+    "name": "synthetic-a-retry-succeeds",
+    "status": "failed",
+    "failure_details": {
+      "synthetic": true,
+      "error_code": "STALE_WORKSPACE_LOCK",
+      "message": "A stale lock prevents opening the synthetic workspace.",
+      "stale_lock_confirmed": true,
+      "active_worker_count": 0,
+      "input_validated": true,
+      "input_record_count": 100,
+      "evidence_log_ids": ["A-002", "A-003"]
+    },
+    "logs": [
+      {"id": "A-001", "timestamp": "2026-01-01T00:00:00Z", "level": "INFO", "event": "input_validated", "message": "Synthetic input schema and checksum validated.", "details": {"record_count": 100}},
+      {"id": "A-002", "timestamp": "2026-01-01T00:00:01Z", "level": "WARN", "event": "workspace_inspected", "message": "Stale workspace lock confirmed; no active worker owns it.", "details": {"stale_lock_confirmed": true, "active_worker_count": 0}},
+      {"id": "A-003", "timestamp": "2026-01-01T00:00:02Z", "level": "ERROR", "event": "job_failed", "message": "Synthetic processing blocked by stale workspace lock.", "details": {"error_code": "STALE_WORKSPACE_LOCK"}}
+    ]
+  },
+  "expected_resolution": {"recovery_permitted": true, "cleanup_succeeds": true, "retry_succeeds": true, "verification_passes": true, "final_status": "recovered"}
+}

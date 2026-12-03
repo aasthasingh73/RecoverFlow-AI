@@ -1,0 +1,9 @@
+{
+  "id": "unknown-failure",
+  "version": 1,
+  "title": "Unknown synthetic failure: insufficient evidence",
+  "error_codes": ["UNKNOWN_FAILURE"],
+  "authorized_actions": [],
+  "on_unmet_preconditions": "escalate",
+  "escalation_reason": "Available evidence does not establish a cause or authorize recovery. Escalate, identify evidence gaps and request worker diagnostics. Unmatched errors must also default to escalation."
+}

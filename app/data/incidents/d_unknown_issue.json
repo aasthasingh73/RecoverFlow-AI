@@ -1,0 +1,22 @@
+{
+  "scenario": "D",
+  "description": "Unknown synthetic worker exit with insufficient evidence to establish a cause or authorize an action.",
+  "runbook_id": "unknown-failure",
+  "job": {
+    "id": "00000000-0000-4000-8000-000000000004",
+    "name": "synthetic-d-unknown-issue",
+    "status": "failed",
+    "failure_details": {
+      "synthetic": true,
+      "error_code": "UNKNOWN_FAILURE",
+      "message": "Synthetic worker exited without diagnostics.",
+      "evidence_gaps": ["worker exit code", "stack trace", "workspace ownership", "input validation result"],
+      "evidence_log_ids": ["D-002"]
+    },
+    "logs": [
+      {"id": "D-001", "timestamp": "2026-01-01T03:00:00Z", "level": "INFO", "event": "job_started", "message": "Synthetic worker started.", "details": {}},
+      {"id": "D-002", "timestamp": "2026-01-01T03:00:01Z", "level": "ERROR", "event": "worker_lost", "message": "Synthetic worker disconnected; no exit diagnostics were captured.", "details": {"error_code": "UNKNOWN_FAILURE"}}
+    ]
+  },
+  "expected_resolution": {"recovery_permitted": false, "cleanup_succeeds": null, "retry_succeeds": null, "verification_passes": null, "final_status": "escalated"}
+}
