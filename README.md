@@ -1,4 +1,7 @@
 # RecoverFlow AI
+Agentic Production Job Triage, Recovery & Escalation Assistant
+
+An AI-assisted backend that investigates failed or stalled batch-processing jobs, maps incidents to documented operational procedures, performs only authorized recovery actions, verifies their outcome, and escalates unresolved issues with supporting evidence.
 
 Backend foundation for investigating **synthetic** batch-job failures. Python 3.11+, FastAPI, PostgreSQL, SQLAlchemy 2.x and Pydantic. All incident data is fabricated; no proprietary Goldman Sachs data is used.
 
