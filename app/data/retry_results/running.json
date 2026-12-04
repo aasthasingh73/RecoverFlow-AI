@@ -1,0 +1,13 @@
+{
+  "id": "synthetic-retry-running-demo",
+  "version": 1,
+  "job_id": "00000000-0000-4000-8000-000000000005",
+  "scheduler_status": "succeeded",
+  "exit_code": 0,
+  "input_record_count": 100,
+  "output_record_count": 100,
+  "input_checksum": "synthetic-input-r-100",
+  "output_checksum": "synthetic-input-r-100",
+  "checksum_valid": true,
+  "error_code": null
+}

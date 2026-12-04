@@ -1,12 +1,18 @@
 from contextlib import asynccontextmanager
+import logging
+from time import monotonic
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import Depends, FastAPI, HTTPException, Response, status
+from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from pydantic import ValidationError
 from sqlalchemy import select, text
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session, selectinload, sessionmaker
 
+from app.logging_config import configure_logging, log_event
 from app.config import Settings
 from app.database import get_session, make_engine
 from app.models import Investigation, Job, JobStatus
@@ -16,14 +22,20 @@ from app.outcomes import OutcomeRequest, OutcomeResult, process_outcome, finaliz
 from app.reinvestigation import reinvestigate
 from app.simulator import OutcomeConflict
 
+logger = logging.getLogger(__name__)
+
 SessionDep = Annotated[Session, Depends(get_session)]
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
-    settings = settings or Settings()
+    try:
+        settings = settings or Settings()
+    except ValidationError:
+        raise RuntimeError("Application configuration invalid; check the local environment") from None
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
+        configure_logging()
         engine = make_engine(str(settings.database_url))
         application.state.session_factory = sessionmaker(engine, expire_on_commit=False)
         try:
@@ -34,6 +46,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application = FastAPI(title=settings.app_name, version="0.1.0", lifespan=lifespan)
 
     application.state.reinvestigator = reinvestigate
+
+    @application.middleware("http")
+    async def record_request(request: Request, call_next):
+        started = monotonic()
+        response = await call_next(request)
+        route = request.scope.get("route")
+        log_event(logger, "api_response", endpoint=getattr(route, "name", "unmatched"),
+                  status=response.status_code, elapsed_ms=round((monotonic() - started) * 1000, 2))
+        return response
+
+    @application.exception_handler(RequestValidationError)
+    async def validation_error(request, error):
+        # Validation locations/types remain useful without echoing arbitrary input values.
+        return JSONResponse(status_code=422, content={"detail": [
+            {"loc": list(item["loc"]), "type": item["type"], "msg": item["msg"]} for item in error.errors()]})
+
+    @application.exception_handler(SQLAlchemyError)
+    async def database_error(request, error):
+        code = 409 if isinstance(error, IntegrityError) else (503 if isinstance(error, OperationalError) else 500)
+        log_event(logger, "database_request_failed", status=code, error_type=type(error).__name__)
+        return JSONResponse(status_code=code, content={"detail": "Database unavailable or state conflict; retry after checking service health."})
+
+    @application.exception_handler(ValidationError)
+    async def runtime_configuration_error(request, error):
+        log_event(logger, "runtime_configuration_invalid")
+        return JSONResponse(status_code=503, content={"detail": "Application configuration invalid; check the local environment."})
 
     @application.get("/health")
     def health(session: SessionDep, response: Response) -> dict[str, str]:

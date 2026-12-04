@@ -49,7 +49,7 @@ class IncidentFixture(CatalogModel):
 
 
 class Precondition(CatalogModel):
-    # Declarative equality predicates; this foundation provides no evaluator.
+    # Declarative equality predicates evaluated by app.policy.
     field: str
     equals: str | bool | int
 
@@ -102,6 +102,22 @@ def seed_incidents(session: Session) -> int:
         if session.get(Job, incident.job.id) is None:
             data = incident.job.model_dump(mode="json", exclude={"id", "status"})
             session.add(Job(id=incident.job.id, status=JobStatus.FAILED, **data))
+            inserted += 1
+    session.flush()
+    return inserted
+
+
+def load_supported_jobs() -> list[JobFixture]:
+    """Original incident catalog plus the explicitly seeded running demonstration."""
+    return [incident.job for incident in load_incidents()] + _load_catalog("demos", JobFixture)
+
+
+def seed_demo_jobs(session: Session) -> int:
+    inserted = 0
+    for fixture in _load_catalog("demos", JobFixture):
+        if session.get(Job, fixture.id) is None:
+            data = fixture.model_dump(mode="json", exclude={"id", "status"})
+            session.add(Job(id=fixture.id, status=JobStatus.FAILED, **data))
             inserted += 1
     session.flush()
     return inserted

@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from app.models import Investigation, Job, JobStatus, RecoveryAttempt, RecoveryOutcome, InvestigationStatus, RecoveryState
 from app.policy import PolicyDecision, validate_policy
 from app.reporting import final_report, record_state
+from app.simulator import simulation_schedule
 
 
 class RecoveryResult(BaseModel):
@@ -70,7 +71,8 @@ def initiate_recovery(investigation_id: UUID, *, session: Session) -> RecoveryRe
             approved_action=proposal["proposed_action"], runbook_id=proposal["runbook_id"],
             runbook_version=proposal["runbook_version"], outcome=RecoveryOutcome.PENDING,
             authorization_evidence={"executor": "deterministic_simulation_v1", "authorized_at": now,
-                                    "authorization": decision.model_dump(mode="json"), "steps": steps},
+                                    "authorization": decision.model_dump(mode="json"), "steps": steps,
+                                    "simulation_schedule": simulation_schedule(attempt_id, now, job_id=job.id)},
             outcome_details="Simulated cleanup recorded and retry initiated; outcome has not been verified.",
         ))
         job.status = JobStatus.PENDING

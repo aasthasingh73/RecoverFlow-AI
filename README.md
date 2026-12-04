@@ -1,572 +1,426 @@
 # RecoverFlow AI
-Agentic Production Job Triage, Recovery & Escalation Assistant
 
-An AI-assisted backend that investigates failed or stalled batch-processing jobs, maps incidents to documented operational procedures, performs only authorized recovery actions, verifies their outcome, and escalates unresolved issues with supporting evidence.
+A local portfolio backend for evidence-backed investigation and **simulated** recovery
+of failed batch jobs. It combines FastAPI, PostgreSQL, a bounded OpenRouter/Nemotron
+agent, Python evidence tools, local MiniLM retrieval, deterministic policy checks,
+an independent Python worker, outcome verification and final reporting.
 
-Backend foundation for investigating **synthetic** batch-job failures. Python 3.11+, FastAPI, PostgreSQL, SQLAlchemy 2.x and Pydantic. All incident data is fabricated; no proprietary Goldman Sachs data is used.
+The default demonstrations use an explicitly labelled scripted provider and toy
+embeddings. They need no API key or model download. Live OpenRouter and real local
+MiniLM are optional. Neither LLM output nor semantic similarity authorizes recovery.
+No real scheduler, filesystem cleanup, proprietary data or destructive action is used.
 
-Task 1 stores jobs and pending investigations. It does **not** implement an AI agent, LLM calls, a job simulator/executor, recovery execution, report generation, or a background worker. Pending investigations remain pending until a future implementation processes them.
+## Architecture
 
-## Directory structure
-
-```text
-app/
-  config.py             Environment and .env settings
-  database.py           Engine, declarative base, request-scoped sessions
-  models.py             Three SQLAlchemy tables and status enums
-  schemas.py            API request/response models
-  main.py               FastAPI application factory and four endpoints
-  catalog.py            Typed JSON loaders and insert-only fixture seeding
-  cli.py                Explicit init-db and seed commands
-  data/
-    incidents/          Four deterministic synthetic incident JSON files
-    runbooks/           Version-controlled recovery policies (data only)
-tests/
-  conftest.py            SQLite default; optional isolated PostgreSQL schemas
-  test_api.py            Endpoints, validation, persistence, no recovery side effects
-  test_catalog_and_database.py  Fixtures, policies, constraints, configuration
-.env.example             Local configuration template; no real credentials
-compose.yaml             Optional local PostgreSQL 16 with persistent volume
-pyproject.toml           Dependencies and pytest configuration
-uv.lock                  Resolved dependency versions
+```mermaid
+flowchart TD
+    User[API client / demonstration command] --> API[FastAPI]
+    API <--> DB[(PostgreSQL: jobs, investigations, attempts)]
+    User --> CLI[Explicit investigation CLI]
+    CLI --> Agent[Bounded read-only investigator]
+    Agent <--> Provider[OpenRouter / Nemotron OR explicit mock]
+    Agent --> Tools[Job metadata and literal log search]
+    Tools --> DB
+    Agent --> RAG[Semantic runbook retrieval]
+    RAG --> Encoder[Local MiniLM OR labelled demo toy vectors]
+    RAG --> Books[Versioned JSON runbooks]
+    Agent --> DB
+    API --> Policy[Deterministic policy validator]
+    Policy --> Books
+    Policy --> DB
+    Policy --> Executor[Atomic simulated cleanup and retry initiation]
+    Executor --> DB
+    Worker[Separate Python polling worker] --> DB
+    Worker --> Simulator[Persisted availability + versioned scheduler result fixtures]
+    Worker --> Verify[Outcome verification]
+    Simulator --> Verify
+    Verify --> DB
+    Verify -->|Verified failure, at most once| Agent
+    Verify --> Report[Deterministic final report / escalation]
+    Report --> DB
 ```
 
-## Setup and run
+1. The API creates a pending investigation for a failed job.
+2. An explicit CLI investigation runs up to six read-only tool calls: database
+   metadata, literal log search and semantic runbook retrieval. Structured output
+   and source references are checked before saving preliminary findings.
+3. A separate recovery request loads the exact runbook ID/version and permitted
+   action, checks strictly typed preconditions, independently reads structured logs,
+   and counts all attempts for the job. Gaps, contradictions or stale evidence reject
+   authorization and produce escalation without changing the job.
+4. Authorization, audit evidence, attempt insertion and simulated initiation commit
+   atomically. The API returns while job and attempt are pending.
+5. The worker polls committed attempts independently. Availability time only releases
+   a fixture result; verification checks identity, chronology, scheduler completion,
+   exit code, record counts and checksums. A running job stays pending.
+6. Verified success marks the job/attempt succeeded and investigation recovered.
+   Verified failure commits its evidence and a durable reinvestigation claim before
+   one read-only agent invocation. The final outcome is escalation, even if the agent
+   suggests another retry. Provider/configuration failures produce deterministic fallback.
+7. GET endpoints expose the persisted evidence, lifecycle state and final report.
 
-Run commands from the repository root. Install Python 3.11+ and either [uv](https://docs.astral.sh/uv/) or pip. Docker with Compose is optional if you already have PostgreSQL.
+## Requirements and configuration
 
-Using uv (uses `.python-version` and `uv.lock`):
+Use Docker with Compose for the complete local stack, or Python 3.11+ plus an existing
+PostgreSQL server for native development. Dependencies are locked in `uv.lock`.
+Linux uses CPU-only PyTorch; the MiniLM model and CPU inference implementation are unchanged.
 
-```bash
-uv sync --locked --extra dev
-source .venv/bin/activate
-cp .env.example .env
+```sh
+cp .env.example .env  # Only if you do not already have a configured .env.
 ```
 
-Alternatively, using an installed Python 3.11+ with pip (resolves versions from `pyproject.toml` rather than the uv lock):
+Set your own `POSTGRES_PASSWORD` and the matching URL-encoded password in
+`DATABASE_URL`. Keep `.env` local; it is Git-ignored and excluded from the Docker
+build context. Existing configured `.env` files need not be replaced. Compose uses
+the same URL credentials and overrides only database host/port inside containers.
+There is no embedded fallback database or application password.
 
-```bash
-python3.11 -m venv .venv
-source .venv/bin/activate
-python -m pip install -e '.[dev]'
-cp .env.example .env
-```
-
-Edit `.env`: replace the placeholder `POSTGRES_PASSWORD` and update the password in `DATABASE_URL` to match. URL-encode special characters in the URL. The `DATABASE_URL` driver must be `postgresql+psycopg://`. Settings read environment variables first, then `.env`; no embedded default database credentials are provided. For an existing PostgreSQL server, set its connection URL and skip the Compose command.
-
-```bash
-docker compose up -d --wait postgres
-python -m app.cli init-db
-python -m app.cli seed
-uvicorn app.main:create_app --factory --reload
-```
-
-Open <http://127.0.0.1:8000/docs> for interactive API documentation. `init-db` creates missing tables and preserves existing ones; it is **not** a migration system and will not alter existing columns. Add migrations when the schema first evolves. `seed` inserts only missing fixture IDs, preserving any modified existing jobs. Both commands are explicit: API startup does not create tables or seed data.
-
-```bash
-docker compose stop postgres
-```
-
-Compose persists data in a named volume. Its PostgreSQL initialization variables apply only to a new volume; changing `.env` later does not change an existing database's password. The API runs locally and has no authentication in this foundation.
-
-## Database schema
-
-All tables use UUID primary keys. PostgreSQL stores structured fields as JSONB and timestamps with time zones. Foreign keys restrict deletion of referenced evidence; indexes cover both foreign keys. Status columns have database CHECK constraints.
-
-| Table | Columns and purpose |
+| Variable | Default / requirement |
 | --- | --- |
-| `jobs` | `id`, `name`, `status`, nullable `failure_details`, structured `logs`, `created_at`, `updated_at` |
-| `investigations` | `id`, `job_id` → jobs, `status`, structured `findings`, nullable structured `final_report`, `created_at`, `updated_at` |
-| `recovery_attempts` | `id`, `investigation_id` → investigations, `approved_action`, `runbook_id`, `runbook_version`, `authorization_evidence`, `outcome`, nullable `outcome_details` and `verification_results`, `created_at`, nullable `completed_at` |
+| `DATABASE_URL` | Required `postgresql+psycopg://user:URL_ENCODED_PASSWORD@localhost:5432/database` |
+| `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` | Required by Compose; match `DATABASE_URL` |
+| `POSTGRES_PORT` / `API_PORT` | Host ports `5432` / `8000` |
+| `DATABASE_HOST`, `DATABASE_PORT` | Optional address overrides; Compose supplies `postgres`, `5432` |
+| `APP_NAME` | `RecoverFlow AI` |
+| `REINVESTIGATION_MODE` | `mock`; set `live` explicitly to use OpenRouter after verified failure |
+| `OPENROUTER_API_KEY` | Required only for live investigation/reinvestigation; never logged |
+| `LLM_MODEL` | `nvidia/nemotron-3.5-super-vl:free` |
+| `EMBEDDING_MODEL` | `sentence-transformers/all-MiniLM-L6-v2` |
+| `EMBEDDING_MODEL_CACHE_DIR` | `.cache/sentence-transformers` |
+| `EMBEDDING_LOCAL_FILES_ONLY` | `false`; set `true` after caching the live model |
+| `EMBEDDING_CACHE_DIR` / `RAG_MIN_SIMILARITY` | `.cache/runbook-embeddings` / `0.3` |
+| `LLM_TIMEOUT_SECONDS` / `INVESTIGATION_TIMEOUT_SECONDS` | `30` / `180` |
+| `WORKER_POLL_SECONDS` / `WORKER_BATCH_SIZE` | `2` / `50` |
+| `WORKER_MAX_ERRORS` | `3` consecutive transient errors |
+| `WORKER_RETRY_SECONDS` / `WORKER_MAX_BACKOFF_SECONDS` | `2` / `60` |
+| `WORKER_REINVESTIGATION_GRACE_SECONDS` | `900` before interrupted claims receive fallback reporting |
+| `SIMULATOR_AUTO_COMPLETE` | `true`; captured per attempt at initiation |
+| `SIMULATOR_COMPLETION_DELAY_SECONDS` | `2`; readiness delay, never an outcome decision |
+| `TEST_DATABASE_URL` | Dedicated PostgreSQL test database, used only with `--postgres` |
 
-Jobs have status `pending`, `running`, `succeeded`, or `failed`. Investigations have status `pending`, `investigating`, `recovered`, or `escalated`. Recovery outcomes are `pending`, `succeeded`, or `failed`. One job can have multiple investigations; an investigation can have multiple recovery-attempt records. Task 1 only creates pending investigations; the other states and recovery table are storage foundations for later work.
+Keep OpenRouter requests optional. API startup, seeding, mock demonstrations and
+mock-mode worker operation do not call OpenRouter or load/download MiniLM weights.
+The live transport has zero SDK retries and a zero-price provider filter; unavailable
+models/providers fail safely rather than switching to a paid endpoint.
 
-Logs include stable IDs, UTC timestamps, level, event, message and structured details. Future findings/reports can reference log IDs. Recovery records can retain the policy ID/version, precondition evidence and verification evidence. JSON fields are intentionally flexible; future recovery code must validate authorization and evidence before writing an attempt. The database does not itself authorize actions or enforce state transitions. With SQLAlchemy, replace JSON values when updating them; nested in-place mutations are not tracked automatically.
+## Start with Docker Compose
 
-## API
-
-| Endpoint | Behavior |
-| --- | --- |
-| `GET /health` | `200` with `{"status":"ok","database":"ok"}` after `SELECT 1`; `503` if the database is unavailable. This checks connectivity, not table initialization. |
-| `GET /jobs/{job_id}` | `200` with job status, failure details and logs; `404` for a missing UUID. |
-| `POST /investigations` | Accepts only `{"job_id":"<UUID>"}`. Stores and returns a pending investigation with `201`; `404` for missing job, `409` for a job that is not failed. Repeated requests create separate investigations. |
-| `GET /investigations/{investigation_id}` | `200` with status, findings, report and recovery-attempt evidence; `404` for a missing UUID. |
-
-Malformed UUIDs or invalid bodies return `422`. Unknown POST fields are rejected. No endpoint executes recovery or processes investigations.
-
-```bash
+```sh
+docker compose --profile app up --build -d --wait
+docker compose --profile app ps
 curl http://127.0.0.1:8000/health
-curl http://127.0.0.1:8000/jobs/00000000-0000-4000-8000-000000000001
+```
+
+The optional `app` profile starts PostgreSQL, a one-shot `init` service, FastAPI and
+the independent worker. `init` runs `bootstrap`: create missing tables, seed original
+incidents and add the running-demo fixture. Inserts are idempotent and preserve all
+existing job modifications, attempts and reports. API and worker wait for initialization;
+the API has an HTTP health check. There is no implicit seed on an API request.
+
+`docker compose up -d --wait postgres` still supports the original native development
+workflow. The Docker image uses the lockfile, excludes local secrets/caches, and runs
+as a non-root user. A named cache volume supports optional live model downloads.
+The first build requires network access for images and Python packages, even for mock demos.
+
+```sh
+docker compose --profile app logs --tail=100 api worker
+docker compose --profile app stop
+```
+
+`stop` preserves data. Do not use `down -v` against a database whose evidence you want
+to keep. PostgreSQL initialization credentials apply only when creating a new volume;
+editing `.env` does not change the password in an existing PostgreSQL cluster.
+
+## The four complete demonstrations
+
+These are **offline mock investigations with real backend policy, database, worker,
+simulation, verification and reporting**. They are not real LLM or MiniLM inference.
+Keep `REINVESTIGATION_MODE=mock` for the reproducible offline demonstration.
+
+| Demo | Job UUID suffix | Result |
+| --- | --- | --- |
+| A | `000000000001` | Investigation → authorized retry → verified success → `RECOVERED` |
+| B | `000000000002` | Investigation → authorized retry → verified failure → one reinvestigation → `ESCALATED` |
+| C | `000000000003` | Invalid-input runbook permits no recovery → safe rejection → `ESCALATED`; no attempt |
+| D | `000000000005` | Investigation → authorized retry → still running → `AWAITING_RETRY_RESULT` retained |
+
+Full job UUIDs start with `00000000-0000-4000-8000-`. The original unknown-failure
+fixture `...0004` is preserved; the final demo D uses a separate `...0005` fixture so
+all four demonstrations can run together without resetting a job or granting another retry.
+
+```sh
+docker compose --profile app exec api python -m app.demo A
+docker compose --profile app exec api python -m app.demo B
+docker compose --profile app exec api python -m app.demo C
+docker compose --profile app exec api python -m app.demo D
+```
+
+Each command creates or reuses that job's investigation, runs the real investigator
+tool loop with a scripted provider if needed, and requests recovery through HTTP.
+It prints the investigation ID and current state, then returns without waiting for
+the retry. Repeating the command reads the existing case and never resets data or
+requests a second attempt. After the worker has polled, repeat A/B to see final states;
+D remains pending across polls and worker restarts. Inspect the complete report using:
+
+```sh
+curl http://127.0.0.1:8000/investigations/INVESTIGATION_UUID
+```
+
+Already-used jobs retain their existing reports and one-retry limit. For a completely
+fresh demonstration, use a separately configured empty database/Compose project;
+seeding deliberately does not reset your original database. A live pre-existing case
+may reject authorization if its saved evidence is incomplete or stale.
+
+For a step-by-step demonstration instead of the convenience command:
+
+```sh
 curl -X POST http://127.0.0.1:8000/investigations \
   -H 'Content-Type: application/json' \
   -d '{"job_id":"00000000-0000-4000-8000-000000000001"}'
-# Replace <investigation_id> with the ID from the POST response:
-curl 'http://127.0.0.1:8000/investigations/<investigation_id>'
-```
-
-## Synthetic incidents and runbooks
-
-| Scenario | Job UUID suffix | Evidence and expected future outcome |
-| --- | --- | --- |
-| A | `000000000001` | Confirmed stale workspace lock, no active worker, validated input. Authorized bounded cleanup/retry would succeed and pass output verification. |
-| B | `000000000002` | Same eligible lock failure, plus intermittent storage warnings. Cleanup would succeed but retry would fail; verification fails and escalation is required. |
-| C | `000000000003` | Required input field missing. No recovery actions authorized; manual correction and escalation required. |
-| D | `000000000004` | Worker lost without exit diagnostics. Evidence gaps remain; no recovery actions authorized. |
-
-The full IDs have prefix `00000000-0000-4000-8000-`. Every fixture starts failed. `expected_resolution` is deterministic test/simulator specification kept in the fixture file; it is **not** seeded as a finding, report, job evidence, or completed recovery. No simulator runs yet.
-
-Three versioned JSON runbooks cover stale locks, invalid input and unknown failure. The stale-lock policy authorizes one logical `cleanup_workspace_and_retry` action, scoped to a synthetic job workspace. Every precondition must have evidence: failed status, matching error code, synthetic data, confirmed stale lock, no active workers, valid input and zero previous recovery attempts. A missing precondition, failed action, failed output verification, prohibited recovery or unmatched error requires escalation. Runbooks contain declarative data, not shell commands. Loading a runbook does not authorize or execute anything; enforcement belongs in the future recovery implementation.
-
-## Tests
-
-With `.venv` activated:
-
-```bash
-python -m pytest -q
-```
-
-The default suite uses a fresh in-memory SQLite database per test with foreign keys enabled. It needs neither `.env` nor a running PostgreSQL server and cannot touch the configured application database. It tests API behavior, stored evidence, all four fixtures, runbook bounds, idempotent seeding, constraints and environment configuration. PostgreSQL DDL compilation is checked, but SQLite tests alone do not establish PostgreSQL runtime compatibility.
-
-To run the same tests against PostgreSQL, create a **separate** test database with a role allowed to create schemas. With the local Compose service running:
-
-```bash
-docker compose exec postgres sh -c 'createdb -U "$POSTGRES_USER" recoverflow_test'
-export TEST_DATABASE_URL='postgresql+psycopg://recoverflow:YOUR_URL_ENCODED_LOCAL_PASSWORD@localhost:5432/recoverflow_test'
-python -m pytest -q --postgres
-```
-
-Use your configured role and port in `TEST_DATABASE_URL`. Each test creates a unique `test_<uuid>` schema and drops only that schema in teardown. `--postgres` fails if the connection variable is missing or unavailable; it never silently substitutes SQLite. If the test database already exists, skip `createdb`.
-
-## Task 2A: read-only Python investigation tools
-
-`app.tools` provides plain Python functions, with no LLM, worker, or recovery
-execution. Existing API behavior, database tables and incident fixtures are unchanged.
-
-```python
-from uuid import UUID
-from sqlalchemy.orm import Session
-from app.tools import get_job_metadata, search_job_logs, get_matching_runbooks
-
-# Supply an existing configured SQLAlchemy engine. No init-db or seed is implicit.
-with Session(engine) as session:
-    job_id = UUID("00000000-0000-4000-8000-000000000001")
-    metadata = get_job_metadata(job_id, session=session)
-    evidence = search_job_logs(job_id, "stale", session=session, limit=10, context=1)
-    policies = get_matching_runbooks(error_code=metadata["failure_details"]["error_code"])
-```
-
-- `get_job_metadata` returns ID, name, status, ISO timestamps and failure details,
-  excluding logs. It works for all existing job statuses. `scheduler_metadata` is
-  explicitly `None`: Task 1 has no scheduler metadata fields, so the tool does not
-  invent deadlines, dependencies, heartbeats or parking reasons.
-- `search_job_logs` performs literal, case-insensitive substring matching across
-  each entry's structured JSON keys and values, in stored array order. Blank or
-  over-500-character queries are rejected. A hit contains `match`, `before` and
-  `after`; each reference includes a **1-based array line**, `event_id` (the stored
-  log `id`, or `None`) and the original structured `entry`. Lines refer to the
-  current stored snapshot, not a source file. Context entries need not match.
-  Defaults return 10 hits with one surrounding entry on either side. `limit` is
-  1–50, `context` is 0–10 per side, and `offset` is a hit offset from 0–1,000,000.
-  `total_matches` and `next_offset` support paging. Overlapping windows may repeat
-  references. Irrelevant queries return an empty match list. No query returns all
-  logs implicitly. Bounds cover entry counts, not bytes or database memory: the
-  existing JSON column must still be loaded and scanned. Large individual entries
-  and concurrent log edits need a future storage/snapshot design.
-- `get_matching_runbooks` requires an exact `error_code` or `runbook_id`, with an
-  optional positive `version`. Multiple selectors combine with AND. Results are
-  ordered by ID/version and retain the full catalog policy: error codes, permitted
-  actions, scope, evidence preconditions, verification and escalation rules.
-  Unknown codes/IDs/versions return `[]`; callers must escalate unmatched cases.
-  There is no inferred fallback or authorization. Policies specify required
-  evidence; actual job evidence comes from metadata and referenced log entries.
-  The catalog currently has one version per ID; without a version selector, every
-  matching stored version is returned rather than silently choosing a policy.
-
-Database tools require a caller-owned `session`, suppress autoflush, issue only
-SELECTs and never commit or roll back. Reads reflect persisted values rather than
-pending ORM edits. Return values are detached JSON-compatible dictionaries/lists;
-mutating them does not update database objects. Missing jobs raise
-`JobNotFoundError` (`LookupError`); malformed IDs and invalid options raise
-`ValueError`. Database and catalog validation errors propagate to the caller.
-Use a dedicated read-only database role/session when database-enforced access
-control is needed. These functions are not a security boundary around a writable
-caller-owned session. No fixture `expected_resolution` is exposed by the tools.
-
-### Future job states: assessment, no schema changes in Task 2A
-
-The current status enum supports `pending`, `running`, `succeeded`, `failed`;
-`POST /investigations` intentionally still accepts only failed jobs. Retrieval
-works for all four states without relaxing that rule. The failure-only incident
-fixtures remain test inputs, not the general job-state model.
-
-The smallest proposed extension is nullable structured scheduler metadata on
-`Job`, validated at ingestion, with a scheduler/source identifier, original
-scheduler state, observed-at time, fail-after deadline, last heartbeat/progress,
-upstream dependency/archive evidence and parking/manual-stage reason as applicable.
-Preserve external evidence and timestamps; absence of an archive alone does not
-prove failure, and `updated_at` is not a worker heartbeat. A pricing/model failure
-can use existing `failed` plus a specific error code and an escalation-only runbook.
-No such runbook is added without concrete evidence and policy requirements.
-
-`stale` is preferably a derived condition on a pending/running job based on an
-explicit deadline or heartbeat policy and a supplied observation time. Waiting
-for an archive and deliberate manual-stage parking must be distinguishable from
-failure. Initially record those scheduler states in metadata; if they need to be
-first-class lifecycle states, add `waiting`/`parked` to `JobStatus` with a migration
-of the existing database CHECK constraint. Do not reinterpret old statuses.
-
-Before admitting non-failed investigations, introduce and test an explicit
-eligibility policy (expired fail-after deadline, overdue dependency, intentional
-parking, etc.) with timestamped evidence and an investigation trigger/reason.
-Keep normal waiting and intentional parking ineligible by default. Read access,
-investigation eligibility and recovery authorization must remain separate.
-Changing that policy or schema is deferred; no deadline evaluator, state
-transition, unpark/cancel action, retry or automatic escalation runs in Task 2A.
-
-## Task 2B: semantic retrieval and preliminary LLM investigation
-
-This opt-in CLI path uses OpenRouter chat completions through the compatible OpenAI SDK,
-with local Sentence Transformers embeddings. It does not call OpenAI’s API. API startup and
-Task 1/2A endpoints remain unchanged; they do not initialize an LLM or incur API
-charges. No job state, recovery attempt, final report or investigation status is
-changed by the agent. Only the existing investigation's `findings` list is
-appended after output validation. The caller's transaction commits that append.
-
-### Configuration and a controlled real-model smoke test
-
-```bash
-uv sync --locked --extra dev
-```
-
-Set `OPENROUTER_API_KEY` in the repository-root `.env` or environment; never commit it.
-Do not put the key in `.venv/.gitignore` or other generated files. `OPENAI_API_KEY`
-is neither required nor used. Chat requests are explicitly pinned to
-`https://openrouter.ai/api/v1`, regardless of `OPENAI_BASE_URL`. Keep
-`DATABASE_URL` pointed at your intended development/test PostgreSQL database.
-Configuration defaults, also shown in `.env.example`:
-
-| Variable | Default | Purpose |
-| --- | --- | --- |
-| `LLM_MODEL` | `nvidia/nemotron-3.5-super-vl:free` | Free OpenRouter model with tools, tool choice and structured outputs |
-| `EMBEDDING_MODEL` | `sentence-transformers/all-MiniLM-L6-v2` | Local CPU model for documents and queries |
-| `EMBEDDING_MODEL_CACHE_DIR` | `.cache/sentence-transformers` | Ignored downloaded model weights |
-| `EMBEDDING_LOCAL_FILES_ONLY` | `false` | Allow initial download; cached weights are preferred even when false |
-| `LLM_TIMEOUT_SECONDS` | `30` | Per-request timeout; automatic SDK retries disabled |
-| `INVESTIGATION_TIMEOUT_SECONDS` | `180` | Overall investigation request/time budget |
-| `EMBEDDING_CACHE_DIR` | `.cache/runbook-embeddings` | Ignored local document-vector cache |
-| `RAG_MIN_SIMILARITY` | `0.3` | Minimum cosine similarity; configurable, not calibrated yet |
-
-Use an **existing investigation UUID**. If needed, create a pending investigation
-through the existing `POST /investigations` endpoint for a seeded synthetic failed
-job, then take its returned ID. The CLI never seeds data or creates investigations:
-
-```bash
-uv run python -m app.cli investigate <existing-investigation-uuid>
-```
-
-For one controlled smoke test, use synthetic scenario A in a development database
-and run that command once. Read `GET /investigations/<id>` afterward and check:
-
-- A new `preliminary_llm_diagnosis` finding contains validated `result`, model and
-  embedding model, threshold, token usage, tool trace/count, and bounded evidence sources.
-- `result` has a diagnosis, exact proposed action ID or `ESCALATE`, runbook
-  ID/version (nullable together), evidence references, uncertainty and next steps.
-- Every citation refers to a retrieved metadata field, current log entry or
-  versioned runbook section. No future fixture outcome is used.
-- `execution_authorized` is false, existing findings remain, status stays pending,
-  and job/recovery/final-report data remains unchanged. ESCALATE is a proposal;
-  it does not change the investigation lifecycle or dispatch a notification.
-
-Real runs send selected job metadata, bounded log evidence and retrieved runbook
-sections to OpenRouter and its model provider. Embedding inference happens locally;
-no text is sent to an embedding API. The configured free model and its active
-NVIDIA endpoint were checked against OpenRouter's public model/endpoints catalog
-on December 4, 2026: prompt/completion pricing was zero, with tools, tool choice,
-response format and structured outputs supported. The request requires supported
-parameters and zero-priced routing, so it will fail rather than silently use a
-paid endpoint. No automatic paid/model fallback is configured. Model availability,
-rate limits and capabilities can change; choose another compatible free model with
-`LLM_MODEL` if needed. Reasoning is explicitly disabled to preserve the 2,000-token
-response budget. Parallel calls are rejected by the agent; the unsupported
-`parallel_tool_calls` request parameter is omitted for this provider.
-
-See the [selected model](https://openrouter.ai/nvidia/nemotron-3.5-super-vl:free),
-[OpenRouter tool calling](https://openrouter.ai/docs/guides/features/tool-calling)
-and [structured outputs](https://openrouter.ai/docs/guides/features/structured-outputs).
-The provider's free endpoint has its own data-use terms; use synthetic incidents
-for the smoke test.
-
-`app/embeddings.py` lazily loads MiniLM on CPU with remote code disabled and
-safetensors weights. The first load downloads the model once into the ignored
-cache; later processes use cached files without Hub requests. CLI startup warms
-the local model before the bounded investigation deadline starts. You can warm it
-without an OpenRouter key:
-
-```bash
-uv run python -c 'from app.embeddings import LocalEmbeddings; LocalEmbeddings().load()'
-```
-
-After download, set `EMBEDDING_LOCAL_FILES_ONLY=true` for strict offline loading.
-MiniLM produces 384-dimensional normalized vectors, with a 256-token input limit;
-the current runbook sections fit that limit. The cosine index and content/model/
-runbook-version cache keys are unchanged. Local embeddings incur no embedding API
-charges. Provider `embedding_tokens` remains zero (not a count of local tokenizer
-work). Usage records retain chat prompt/completion tokens and provider-reported
-`cost_usd` when supplied. Free-provider capacity and output quality are not
-guaranteed. Ordinary tests use mocks and make no paid API calls.
-
-### Retrieval, bounds and validation
-
-`app/rag.py` converts each runbook into an overview/escalation section and an
-individual section for each permitted action, including scope, evidence
-preconditions, limits, verification and failure behavior. Every section retains
-runbook ID, version, section name and exact source text. Source references look
-like `stale-workspace-lock@1:action-0`. Unit-normalized vectors are ranked by cosine
-similarity with deterministic reference ordering for ties and a minimum score.
-Document cache keys include embedding model and complete source content, so edits
-and model changes invalidate affected vectors. Writes are atomic; corrupt cache
-entries are regenerated. Vectors with invalid values, zero norm or mismatched
-dimensions are rejected. Delete the ignored cache directory to force a rebuild.
-There is no vector database and no query embedding persistence.
-
-`app/investigator.py` exposes three model-callable tools: `get_job_metadata`,
-`search_job_logs` (both reuse `app/tools.py`) and `search_runbooks_semantic`.
-The tool closures bind the investigation's job ID so the model cannot read another
-job by supplying its ID. Semantic retrieval is distinct from the unchanged exact
-`app.tools.get_matching_runbooks` function.
-
-The loop allows **at most six total tool calls and seven chat requests**, with
-parallel calls rejected. Invalid tool arguments consume budget;
-there is no unbounded retry/correction loop. All three retrieval tools must
-succeed before a final answer can be accepted. Until they do, the next required
-source is the only offered tool and OpenRouter tool choice is required, enforcing
-serial metadata → logs → semantic retrieval before allowing a final answer. Agent log searches are capped at
-10 hits and two surrounding events per side; semantic searches at three sections.
-Each tool response is capped at 20,000 characters, and each chat response at 2,000
-completion tokens. Oversized results produce a safe tool error and never enter
-the model context. The existing JSON log column is still loaded/scanned locally.
-Request timeouts are shortened to the remaining overall budget, and the deadline
-is checked between operations. This is not process-level cancellation of local
-CPU/database operations.
-
-Pydantic validates the strict output schema. Citations must match the tool evidence
-ledger; stored metadata/logs and catalog text are checked again before persistence.
-A PostgreSQL row lock serializes findings appends at save time and protects job
-snapshot validation through commit. SQLite has different concurrency semantics;
-these tests establish functional parity, not multi-writer concurrency guarantees.
-A non-ESCALATE proposal must name a retrieved runbook version and an exact action
-matching the job's persisted error code; it also requires a failed job. Preconditions
-are **not** evaluated or authorized by this agent. Any proposed action still needs
-an independent evidence/authorization gate before a future executor can use it.
-Semantic similarity alone can never satisfy that gate.
-
-Source text is treated as untrusted data in the system prompt. Citation checks
-prove source existence and snapshot consistency, not that the model's reasoning
-is correct or that evidence logically supports every sentence. Human review is
-required. Unknown queries may yield no semantic matches; the model must propose
-ESCALATE rather than invent a runbook. Refusals, truncation, provider failures,
-invalid citations, changed evidence and budget exhaustion fail without saving
-partial findings. Provider exception text is suppressed in CLI output.
-
-### Tests and current verification
-
-```bash
-uv run python -m pytest -q
-# Use a dedicated PostgreSQL test DB and TEST_DATABASE_URL as described above:
-uv run python -m pytest -q --postgres
-```
-
-Ordinary tests inject deterministic semantic vectors and scripted model messages;
-an HTTP mock also exercises the real SDK request/response serialization. Tests
-cover paraphrased retrieval, no matches, source/version fidelity, cache reuse and
-invalidation, invalid vectors, bounded tool calls, malformed/cross-job arguments,
-wrong or stale evidence, exact-policy proposal checks, failures, timeouts, and CLI
-persistence without recovery side effects. Fake semantic vectors test wiring and
-ranking mechanics; they do not measure real embedding relevance or model accuracy.
-
-Real local embedding smoke tests are opt-in, so ordinary tests never download a
-model. After warming the weights, run these completely offline:
-
-```bash
-RUN_LOCAL_EMBEDDING_TESTS=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 uv run python -m pytest -q
-```
-
-They verify real semantic paraphrases for abandoned workspace locks, malformed
-input and unexplained crashes, plus an unrelated astronomy query with no matches.
-A vague query about a vanished worker can rank the lock policy above the unknown-
-failure policy; semantic scores are relevance hints and exact-policy/evidence
-checks still govern proposals. The threshold is not a calibrated safety decision.
-
-Verification on December 4, 2026: **122 passed on SQLite and 122 passed on
-PostgreSQL 16**, with real offline MiniLM tests enabled. This retains the 114
-regression cases (provider-specific expectations updated for OpenRouter/local
-embeddings) and adds eight checks. Ordinary offline mocked runs pass 118 tests
-and skip the four opt-in real-embedding cases.
-
-A fresh-process live CLI run on the existing pending synthetic scenario A
-succeeded and appended one preliminary finding. It made three successful calls:
-metadata, log search and semantic retrieval. Actual runbook hits were
-`stale-workspace-lock@1:overview` (cosine 0.7221) and
-`stale-workspace-lock@1:action-0` (0.5917). All six citations matched retrieved
-metadata or runbook sources. The literal log query returned no entries; the result
-explicitly reported this gap and the unavailable prior recovery-attempt count.
-The conditional proposed action was `cleanup_workspace_and_retry`, with
-`execution_authorized=false`; no recovery ran. Job data, recovery records,
-investigation lifecycle and final report remained unchanged.
-
-The successful run reported 4,772 prompt tokens, 531 completion tokens, zero remote
-embedding tokens and $0 provider cost. Earlier compatibility attempts were rejected
-for skipped evidence tools or batched calls and saved no findings. Required serial
-tool offering resolved those failures without increasing the six-call limit.
-Credentials were loaded from the ignored local environment and never logged.
-
-## Task 3: explicit deterministic recovery simulation
-
-Task 2 investigation remains read-only. After saving preliminary findings for an
-existing investigation, explicitly request authorization and simulated initiation:
-
-```sh
+# Copy the returned investigation id:
+docker compose --profile app exec api python -m app.cli investigate INVESTIGATION_UUID --mock
 curl -X POST http://127.0.0.1:8000/investigations/INVESTIGATION_UUID/recovery
+curl http://127.0.0.1:8000/investigations/INVESTIGATION_UUID
 ```
 
-The new endpoint takes no body. It returns `authorization` with `decision`
-(`AUTHORIZED` or `REJECTED`), `reason` and `evidence`, plus `attempt_id`,
-`initiated` and `repeated`. A policy rejection returns HTTP 200 with `REJECTED`;
-a missing investigation returns 404. Existing endpoint meanings are unchanged.
-No LLM tool can call the executor, and investigation completion never starts recovery.
+Initial investigation remains an explicit CLI operation; it never runs recovery.
+Closed cases and jobs with existing attempts reject a new initial diagnosis. For
+**live** investigation, configure your OpenRouter key and omit `--mock`. That path
+uses the unchanged Nemotron transport and real local MiniLM. Set
+`REINVESTIGATION_MODE=live` before starting/recreating the worker if its failure analysis
+should also use the live provider. Real provider output can safely reject/escalate a
+case rather than produce the scripted expected result.
 
-The validator loads the exact proposed runbook ID/version and permitted action,
-compares saved metadata and cited evidence with current database state, and evaluates
-each equality precondition with strict value types. It independently reads structured
-job logs to establish input validation, stale lock ownership, zero active workers and
-the matching failure episode. Missing, duplicate, contradictory, malformed or stale
-evidence rejects authorization. Freshness means an unchanged saved job snapshot
-and an unambiguous ordered failure episode; fixture dates are historical, so no
-wall-clock age inference is made. An empty model log search can pass only when this
-independent database retrieval establishes all required log facts. The attempt count
-comes from all recovery attempts across every investigation of the job. Model prose,
-claims about prior attempts, semantic similarity and fixture expected outcomes never
-authorize execution.
-
-Only `cleanup_workspace_and_retry` is implemented. No existing runbook permits
-cancellation. The simulation records workspace cleanup and one initiated retry in
-the existing recovery-attempt table and appends a job log. It makes no filesystem
-changes or scheduler calls. The job becomes `pending`; the attempt remains `pending`,
-with no completion timestamp or verification results. Investigation status and final
-report remain unchanged. This records initiation, **not successful recovery**.
-
-The recovery service requires a fresh dedicated SQLAlchemy session and owns its
-transaction. PostgreSQL locks the investigation and job rows before validation;
-SQLite takes a write reservation with `BEGIN IMMEDIATE` before reading. The job
-lock serializes requests even across separate investigations. Authorization,
-attempt insertion, audit findings and simulated state changes commit atomically.
-An insertion failure rolls everything back. The investigation UUID is the stable
-request identity: repeating it returns its original attempt without another action.
-Another investigation for that job cannot bypass the one-attempt limit. These
-invariants apply to the application service; direct administrative SQL writes must
-respect the same locking protocol. No schema migration is required.
-
-Read authorization evidence and pending attempts through the existing
-`GET /investigations/{id}` endpoint. Rejections are preserved in investigation
-findings and leave the job unchanged. Approved attempts preserve the complete
-runbook, job snapshot, independently verified log proof, attempt count and simulated
-step history for subsequent verification.
-
-Task 3 stops at initiation. Task 4 below adds explicit outcome verification,
-bounded reinvestigation and final reporting. Background work and polling remain
-outside the implementation.
-
-Tests use the existing SQLite/PostgreSQL test harness. Concurrency tests use
-independent connections (a file-backed database on SQLite), covering both repeated
-requests and separate investigations for the same job. Enable the cached MiniLM
-integration checks with `RUN_LOCAL_EMBEDDING_TESTS=1 HF_HUB_OFFLINE=1
-TRANSFORMERS_OFFLINE=1` when running either suite.
-
-## Task 4: simulated outcomes, bounded reinvestigation and final reports
-
-After explicit recovery initiation, the job and attempt remain pending. Advance
-and inspect the **local simulator** through the application service:
+## Native development
 
 ```sh
-# Report a still-running simulated retry; this never marks it failed.
-curl -X POST http://127.0.0.1:8000/investigations/INVESTIGATION_UUID/outcome \
-  -H 'Content-Type: application/json' \
-  -d '{"attempt_id":"ATTEMPT_UUID","phase":"running"}'
-
-# Explicitly advance the local simulator to its versioned completion result.
-curl -X POST http://127.0.0.1:8000/investigations/INVESTIGATION_UUID/outcome \
-  -H 'Content-Type: application/json' \
-  -d '{"attempt_id":"ATTEMPT_UUID","phase":"completed"}'
+uv sync --locked --extra dev
+# Or: python3.11 -m venv .venv; .venv/bin/python -m pip install -e '.[dev]'
+docker compose up -d --wait postgres
+.venv/bin/python -m app.cli bootstrap
+# Terminal 1:
+.venv/bin/python -m uvicorn app.main:create_app --factory --host 127.0.0.1 --port 8000
+# Terminal 2:
+.venv/bin/python -m app.worker
+# Terminal 3:
+.venv/bin/python -m app.demo A
 ```
 
-This is an explicit simulation command, not an external callback receiver. Clients
-cannot supply status, exit codes, record counts, checksums or a success assertion;
-extra request fields are rejected. A future worker can call `process_outcome` with
-the same fresh-session contract. No polling worker or real scheduler is present.
+If pip is used on Linux, install CPU PyTorch first from its official CPU index to
+avoid unnecessary CUDA packages. `uv` selects CPU wheels automatically from the lock.
+The original `init-db`, `seed`, and live `investigate` commands remain available;
+`seed` still inserts only the original four incident fixtures. `bootstrap` additionally
+inserts the dedicated running demonstration. `init-db` uses `create_all`, not a migration
+engine; no schema changes were needed for the final engineering pass.
 
-The server reads versioned scheduler result fixtures in `app/data/retry_results/`.
-Scenario A completes successfully with matching input/output record counts and
-checksums; B completes with a nonzero exit code and `STORAGE_UNAVAILABLE`.
-The simulator is separate from the LLM and does not use incident
-`expected_resolution` values. Unknown jobs or modified original fixture snapshots
-have no inferred scheduler outcome. Supporting more jobs requires authoritative
-simulator fixtures or a future scheduler adapter.
+## API and lifecycle contract
 
-Verification checks source identity/version/content digest, attempt and job binding,
-observation timestamps, unchanged database job evidence, scheduler completion and
-exit code. Successful completion also requires matching record counts and checksum
-values with an explicit valid-checksum assertion. A running result stays pending;
-a completed scheduler run with failed output verification is a failed recovery.
-Invalid, contradictory or stale evidence returns HTTP 409 and rolls back all changes;
-a missing investigation/attempt returns 404. Repeated observations are idempotent.
-Running observations after completion and changed source fixtures are rejected.
+| Endpoint | Meaning |
+| --- | --- |
+| `GET /health` | Database connectivity: `200` healthy, `503` unavailable; not a schema check |
+| `GET /jobs/{id}` | Job status, structured failure details and logs |
+| `POST /investigations` | Body `{"job_id":"UUID"}`; `201`, requires a failed job |
+| `GET /investigations/{id}` | Status, `recovery_state`, findings, final report and attempt history |
+| `POST /investigations/{id}/recovery` | No body; explicit authorization and simulated initiation |
+| `POST /investigations/{id}/outcome` | Debug command: `{"attempt_id":"UUID","phase":"running"}` or `"completed"` |
+| `POST /investigations/{id}/recovery/{attempt_id}/finalize` | Deterministic fallback report for an interrupted verified failure |
 
-`GET /investigations/{id}` now includes `recovery_state`:
+Unknown IDs return `404`; invalid requests return `422` without echoing arbitrary
+sensitive input. State/evidence conflicts return `409`. Policy rejection deliberately
+returns `200` with `authorization.decision=REJECTED`, reason and evidence. Database
+outages/runtime configuration errors return sanitized `503` responses. No credentials,
+request bodies, raw provider exceptions or connection strings are included in application logs.
+Application events use JSON with event names, status, timing and relevant identifiers.
 
-- `AWAITING_RETRY_RESULT`: initiated or running; no final report yet.
-- `RECOVERED`: independently verified success; job and attempt succeeded.
-- `RECOVERY_FAILED`: verified terminal failure with reinvestigation pending/in progress.
-- `ESCALATED`: authorization rejected, or failed recovery reported after reinvestigation.
+Job status is `pending`, `running`, `succeeded`, or `failed`; recovery attempt outcome
+is `pending`, `succeeded`, or `failed`. Investigation status preserves the existing
+`pending`, `investigating`, `recovered`, `escalated` database values. The richer persisted
+lifecycle is exposed as `recovery_state`:
 
-These values are persisted as lifecycle findings and exposed through a property.
-Existing database status enums, tables and constraints are unchanged. Original Task 3
-pending attempts expose `AWAITING_RETRY_RESULT` without a migration or reseeding.
-Existing rejection records acquire a final report when recovery is explicitly
-requested again; historical reports are not rewritten at startup.
+- `AWAITING_RETRY_RESULT`: initiated or running; no final report.
+- `RECOVERED`: independently verified scheduler and output success.
+- `RECOVERY_FAILED`: verified terminal failure, before reinvestigation/fallback finishes.
+- `ESCALATED`: policy rejection, or final report after failed recovery.
 
-On terminal failure, the service atomically records failed job/attempt state,
-verification evidence, new synthetic logs and a durable reinvestigation claim.
-It then calls the existing Nemotron/OpenRouter investigator with local MiniLM,
-outside database write locks. Context includes original findings, authorization,
-failed action, verified result, new logs and the exhausted automated retry budget.
-One investigator invocation is allowed, using its existing bounded tool protocol.
-The agent remains read-only; any retry suggestion is supplementary text and cannot
-cause execution. Configuration/provider/validation failures produce a sanitized,
-deterministic fallback escalation. Duplicate processing never invokes it again.
-Concurrent duplicates may observe `RECOVERY_FAILED` until the original caller
-finishes; subsequent reads expose the final escalation report.
+Final reports include identifiers, original failure, initial diagnosis, proposed action,
+exact runbook version, authorization reason/evidence, attempt history, completion and
+verification evidence, optional reinvestigation findings, final outcome and next steps.
+The manual outcome endpoint is synchronous and can invoke reinvestigation; normal
+asynchronous operation uses `/recovery` and the worker. It can explicitly complete
+the held-running demo using its authoritative completion fixture, for debugging.
 
-If a process dies after claiming reinvestigation, at-most-once invocation deliberately
-takes precedence over automatically retrying the provider. Finish reporting explicitly:
+## Safety, concurrency and restarts
+
+- Only `cleanup_workspace_and_retry` is supported; no runbook authorizes cancellation.
+  Nothing touches a real filesystem workspace or scheduler.
+- Authorization re-reads authoritative job state, validates exact runbook membership,
+  evaluates strict equality preconditions and verifies structured log facts independently
+  of model search results. Unverified attempt counts never default to zero.
+- Freshness is an unchanged database snapshot and an unambiguous failure episode.
+  Historical synthetic log dates are intentional; no wall-clock log-age inference is used.
+- Investigation/job row locks serialize authorization with attempt creation. Every
+  investigation of a job shares the same maximum of one automated retry, including
+  failed attempts. Repeated requests return the original attempt.
+- Workers use nonblocking session advisory locks across their entire processing call;
+  service write transactions remain short. SQLite tests use same-host OS file locks.
+  Process/connection loss releases the worker guard; transactional evidence and claims persist.
+- One replaceable `worker_control` finding stores due time, consecutive errors and a
+  halted flag. Operational database errors have bounded exponential backoff. Invalid
+  evidence or exhausted retries halts that attempt without fabricating a job outcome.
+  Whole-database outages have a bounded cycle budget, then worker exit code `1`.
+- A failed recovery commits its durable invocation claim before provider work. No duplicate
+  callback, competing worker or restart invokes that model a second time. After the grace
+  period, interrupted claims use the existing deterministic fallback finalizer.
+- A healthy worker holds its advisory guard during reinvestigation. Manual requests do
+  not hold that guard; keep the grace period longer than expected manual model-load/provider
+  time. An expired manual claim may receive a fallback report; a late response cannot
+  overwrite an already persisted report. Finalization rechecks verified job evidence.
+- SIGINT/SIGTERM interrupt idle polling promptly. Active verification/provider work finishes
+  before exit. Compose allows 210 seconds for normal worker shutdown; cold model loading
+  can take longer, so warm/cache live models. Hard exits are safe but can require fallback.
+- Legacy attempts without an availability schedule conservatively remain running until a
+  manual outcome command. Existing reports and original fixture IDs remain compatible.
+
+Halted attempts are visible in findings and sanitized logs. After resolving the cause,
+use the debugging endpoints; deliberate retry-control resets require trusted database
+administration. There is no public reset route or automatic second recovery attempt.
+
+## Tests and CI
 
 ```sh
-curl -X POST http://127.0.0.1:8000/investigations/INVESTIGATION_UUID/recovery/ATTEMPT_UUID/finalize
+# Fast, network-free tests; four optional real-MiniLM checks are skipped:
+uv run --locked --extra dev python -m pytest -q
+
+# PostgreSQL: create a dedicated test database and set TEST_DATABASE_URL privately.
+# It must use postgresql+psycopg:// and a role allowed to create schemas.
+uv run --locked --extra dev python -m pytest -q --postgres
+
+# After real MiniLM weights are cached, include actual local inference checks:
+RUN_LOCAL_EMBEDDING_TESTS=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+  .venv/bin/python -m pytest -q
+RUN_LOCAL_EMBEDDING_TESTS=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+  .venv/bin/python -m pytest -q --postgres
 ```
 
-This endpoint requires a verified failed attempt, creates a deterministic fallback
-escalation, and never calls the model. Repeated finalization is idempotent. Calling it
-while an agent is still in progress chooses fallback reporting; the eventual agent
-response cannot overwrite the already persisted final report.
+`--postgres` requires an available dedicated `TEST_DATABASE_URL`; it never silently
+substitutes SQLite. Every test creates and drops only its unique schema. Tests use
+scripted/mocked LLMs, genuine policy and transaction services, deterministic simulated
+outcomes, independent processes, concurrent requests/workers, SIGTERM and hard process
+exit. The complete four-demonstration integration test uses the same API and commands'
+application functions as the manual workflow. No automated test calls OpenRouter.
 
-Final reports include identifiers, initial diagnosis, original failure, proposed action,
-exact runbook reference, authorization and reason, recovery history, completion and
-verification evidence, optional reinvestigation findings, final status and next steps.
-Authorization rejection now closes the investigation as escalated, writes a report,
-and changes neither the job nor executed-attempt history. The same rejection request
-returns the persisted decision. All Task 3 job-wide retry-limit checks remain intact.
+GitHub Actions runs SQLite and PostgreSQL suites with a disposable PostgreSQL service,
+locked CPU dependencies and no API secrets. Its database password is an intentionally
+public, short-lived CI-only value; it is not a local/application credential. Optional
+real-MiniLM model-download tests are skipped in CI; local cached-inference checks can
+be enabled as above. Remote CI execution requires committing/pushing and is not implied
+by local verification.
 
-Validation distinguishes deterministic simulation from model behavior: the outcome
-fixtures and database transitions run end to end; reinvestigation tests use scripted
-or failing providers, including the existing investigator's actual tool loop.
-Cached real MiniLM inference checks remain enabled in the full-suite verification.
-No live OpenRouter/Nemotron call was made as part of Task 4 verification.
+## Project structure
+
+```text
+.github/workflows/tests.yml    SQLite + PostgreSQL CI
+.dockerignore                 Exclude local credentials and caches from builds
+.env.example                  Complete local configuration template
+.gitignore
+.python-version
+Dockerfile                    Locked non-root application image
+compose.yaml                  PostgreSQL plus optional init/API/worker profile
+pyproject.toml                 Dependencies and CPU-only Linux torch source
+uv.lock                       Locked dependency graph
+README.md
+app/
+  __init__.py
+  catalog.py                  Typed, versioned fixture/runbook loading and insert-only seeding
+  cli.py                      init-db, seed, bootstrap, investigate [--mock]
+  config.py                   Validated database, worker, simulator and agent settings
+  database.py                 SQLAlchemy engine/session boundary
+  demo.py                     Offline API + investigator orchestration, A/B/C/D
+  embeddings.py               Real local MiniLM encoder
+  investigator.py             Bounded, source-checked read-only tool loop
+  llm.py                      Live OpenRouter transport
+  logging_config.py           Structured, sanitized application events
+  main.py                     FastAPI routes and error handling
+  mock_agent.py               Explicit scripted provider and toy demo embeddings
+  models.py                   Three existing database tables and lifecycle view
+  outcomes.py                 Verification, durable claim and failure finalization
+  policy.py                   Deterministic authorization
+  rag.py                      Source-preserving semantic retrieval and cache
+  recovery.py                 Atomic simulated initiation
+  reinvestigation.py          Mock/live existing-agent adapter
+  reporting.py                Deterministic evidence-backed reports
+  schemas.py                  API response/request models
+  simulator.py                Scheduler evidence verification and availability
+  tools.py                    Deterministic read-only evidence tools
+  worker.py                   Separate database polling process
+  data/
+    incidents/
+      a_retry_succeeds.json
+      b_retry_fails.json
+      c_recovery_prohibited.json
+      d_unknown_issue.json
+    demos/running.json        Dedicated held-running demonstration
+    retry_results/
+      a.json
+      b.json
+      running.json
+    runbooks/
+      stale_workspace_lock.json
+      invalid_input.json
+      unknown_failure.json
+tests/
+  conftest.py
+  test_api.py
+  test_catalog_and_database.py
+  test_embeddings.py
+  test_investigator.py
+  test_llm_and_cli.py
+  test_local_semantic_integration.py
+  test_mvp_integration.py
+  test_outcomes.py
+  test_rag.py
+  test_recovery.py
+  test_tools.py
+  test_worker.py
+```
+
+Ignored `.env`, `.venv`, `.cache`, pytest caches, IDE files and generated egg-info
+are local runtime artifacts. They are not source files or required to be committed.
+No Git history rewrite or destructive cleanup is part of project setup.
+
+## Design decisions and limitations
+
+This is a portfolio MVP, not a production deployment. The scheduler/output facts are
+synthetic fixtures; matching fixture checksums do not prove real external output integrity.
+The offline mode demonstrates wiring and safety, not model quality. Live OpenRouter
+availability, structured-output compatibility and free-model capacity can vary; the
+application rejects unsupported output instead of weakening safety or changing providers.
+
+There is no authentication, frontend, cloud service, real cleanup, real scheduler,
+LangGraph, Redis, Celery, Kafka or Kubernetes. Keep the API bound to localhost; Docker
+publishes its port on loopback. Workers are sequential and use an extra PostgreSQL
+connection for advisory locking. Candidate discovery scans eligible history and filters
+due state in Python. JSON logs/evidence and reports are bounded by this small synthetic
+catalog rather than designed for production log volume.
+
+Future scaling work would normalize/index queue state, add migrations and a trusted
+scheduler adapter, externalize immutable logs/output evidence, introduce access control,
+add supervision/metrics and tune connection budgets. These are deliberately outside
+this final local engineering pass. Run a separate demo database if you need fresh
+results; never bypass the one-retry rule by resetting evidence in place.
+
+
+## Final local verification
+
+The final engineering pass passed **244 tests on SQLite and 244 on PostgreSQL**,
+including actual cached MiniLM inference checks. A separate, disposable Compose stack
+was built and started with initialization, API and worker services. Its A/B/C/D demo
+commands reached `RECOVERED`, `ESCALATED`, `ESCALATED`, and
+`AWAITING_RETRY_RESULT`, respectively. Repeated demo commands and a worker restart
+preserved the same investigations and outcomes. That temporary stack and its volumes
+were removed; the existing development database was not reset or used for the smoke test.
+
+The container smoke test used the labelled mock provider/toy embeddings. No live
+OpenRouter call was made during this pass. The source audit found no local API key,
+password or database URL in tracked/proposed files. GitHub Actions configuration was
+validated locally; remote CI has not run because these changes have not been pushed.

@@ -6,10 +6,10 @@ from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.models import Investigation, Job
+from app.models import Investigation, InvestigationStatus, Job, JobStatus, RecoveryAttempt
 from app.llm import ProviderError
 from app.rag import SemanticRunbooks, runbook_sections
 from app.tools import get_job_metadata, search_job_logs, get_matching_runbooks
@@ -226,6 +226,7 @@ def investigate_existing(investigation_id: UUID, *, session: Session, agent: Inv
     if investigation is None:
         raise InvestigationError("Investigation not found")
     job_id = investigation.job_id
+    _check_initial_investigation(investigation, session)
     result, audit = agent.run(job_id, session=session)
     # Serialize appends without holding a PostgreSQL row lock during paid API calls.
     investigation = session.scalar(select(Investigation).where(Investigation.id == investigation_id)
@@ -233,6 +234,7 @@ def investigate_existing(investigation_id: UUID, *, session: Session, agent: Inv
     if investigation is None or investigation.job_id != job_id:
         raise InvestigationError("Investigation changed during diagnosis; no findings saved")
     session.execute(select(Job.id).where(Job.id == job_id).with_for_update()).scalar_one()
+    _check_initial_investigation(investigation, session)
     ledger = {source["reference"]: source for source in audit["evidence_sources"]}
     snapshot = {source["reference"].split(":", 1)[1]: source["value"]
                 for source in ledger.values() if source["kind"] == "metadata"}
@@ -244,3 +246,12 @@ def investigate_existing(investigation_id: UUID, *, session: Session, agent: Inv
         "usage": dict(getattr(agent.backend, "usage", {})), **audit,
     }]
     return result
+
+
+def _check_initial_investigation(investigation, session):
+    status = session.scalar(select(Job.status).where(Job.id == investigation.job_id))
+    attempts = session.scalar(select(func.count()).select_from(RecoveryAttempt).join(Investigation)
+                              .where(Investigation.job_id == investigation.job_id))
+    if (investigation.status in {InvestigationStatus.RECOVERED, InvestigationStatus.ESCALATED}
+            or investigation.final_report is not None or status != JobStatus.FAILED or attempts):
+        raise InvestigationError("Initial investigation requires an open failed job without recovery attempts")

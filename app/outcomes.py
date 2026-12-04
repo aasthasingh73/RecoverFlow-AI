@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
-from app.catalog import load_incidents
+from app.catalog import load_supported_jobs
 from app.investigator import Diagnosis
 from app.models import Investigation, InvestigationStatus, Job, JobStatus, RecoveryAttempt, RecoveryOutcome, RecoveryState
 from app.reinvestigation import reinvestigate
@@ -59,6 +59,13 @@ def _response(investigation, attempt, repeated=False):
                          repeated=repeated, final_report=investigation.final_report)
 
 
+def _assert_verified_job_state(attempt, job):
+    previous = attempt.verification_results or {}
+    if (previous.get("job_logs") != job.logs or
+            previous.get("job_state_after") != {"status": job.status.value, "failure_details": job.failure_details}):
+        raise OutcomeConflict("Job evidence changed after the last scheduler observation")
+
+
 def _finish(investigation, job, attempt, result):
     investigation.findings = [*investigation.findings, {"type": "reinvestigation_result", **result}]
     investigation.status = InvestigationStatus.ESCALATED
@@ -81,10 +88,8 @@ def process_outcome(investigation_id: UUID, request: OutcomeRequest, *, session:
     with session.begin():
         investigation, job, attempt = _lock(session, investigation_id, request.attempt_id)
         previous = attempt.verification_results
-        if previous and (previous.get("job_logs") != job.logs or
-                         previous.get("job_state_after") != {"status": job.status.value,
-                                                              "failure_details": job.failure_details}):
-            raise OutcomeConflict("Job evidence changed after the last scheduler observation")
+        if previous:
+            _assert_verified_job_state(attempt, job)
         if attempt.outcome != RecoveryOutcome.PENDING and request.phase != "completed":
             raise OutcomeConflict("Stale running result after terminal completion")
         observation = observe_retry(attempt, job, request.phase)
@@ -102,7 +107,7 @@ def process_outcome(investigation_id: UUID, request: OutcomeRequest, *, session:
         if len(initiation) != 1:
             raise OutcomeConflict("Missing or ambiguous retry initiation evidence")
         if not previous:
-            original = next((i.job for i in load_incidents() if i.job.id == job.id), None)
+            original = next((fixture for fixture in load_supported_jobs() if fixture.id == job.id), None)
             original_logs = [entry.model_dump(mode="json") for entry in original.logs] if original else []
             if job.logs != [*original_logs, initiation[0]]:
                 raise OutcomeConflict("Unexpected or changed job evidence after retry initiation")
@@ -177,6 +182,7 @@ def finalize_failed_recovery(investigation_id: UUID, attempt_id: UUID, *, sessio
                 or attempt.verification_results.get("passed") is not False
                 or job.status != JobStatus.FAILED):
             raise OutcomeConflict("Only a verified failed recovery may be finalized")
+        _assert_verified_job_state(attempt, job)
         if investigation.final_report is not None:
             return _response(investigation, attempt, repeated=True)
         _finish(investigation, job, attempt, {"status": "FALLBACK", "attempt_id": str(attempt.id),

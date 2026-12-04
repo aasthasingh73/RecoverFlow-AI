@@ -27,7 +27,7 @@ def _job_id(job_id: UUID | str) -> UUID:
 def get_job_metadata(job_id: UUID | str, *, session: Session) -> dict[str, Any]:
     """Read persisted metadata for any job status without loading its logs.
 
-    Task 1 has no scheduler fields. Return null explicitly rather than deriving
+    No real scheduler metadata exists. Return null explicitly rather than deriving
     scheduler state or deadlines from timestamps or synthetic fixture outcomes.
     """
     identity = _job_id(job_id)

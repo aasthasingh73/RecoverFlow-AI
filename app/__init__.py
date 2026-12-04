@@ -1,1 +1,1 @@
-"""RecoverFlow AI backend foundation."""
+"""RecoverFlow AI: evidence-backed synthetic investigation and recovery."""

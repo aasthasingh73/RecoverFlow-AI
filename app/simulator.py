@@ -1,5 +1,5 @@
 """Versioned local scheduler evidence. Request bodies never supply result facts."""
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from importlib.resources import files
 import json
@@ -8,7 +8,7 @@ from uuid import UUID, uuid5
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
-from app.catalog import load_incidents
+from app.catalog import load_supported_jobs
 from app.models import Job, RecoveryAttempt
 
 
@@ -101,10 +101,10 @@ def verify_observation(attempt: RecoveryAttempt, job: Job, raw: dict, phase: str
         fixture, digest = retry_fixture(job.id)
         audit = attempt.authorization_evidence
         snapshot = audit["authorization"]["evidence"]["job_snapshot"]
-        incidents = [i for i in load_incidents() if i.job.id == job.id]
+        incidents = [fixture for fixture in load_supported_jobs() if fixture.id == job.id]
         if len(incidents) != 1:
             raise OutcomeConflict("Unknown simulation job")
-        original = incidents[0].job
+        original = incidents[0]
         if (snapshot["failure_details"] != original.failure_details or snapshot["name"] != original.name
                 or snapshot["id"] != str(job.id) or audit["executor"] != "deterministic_simulation_v1"
                 or audit["authorization"]["decision"] != "AUTHORIZED"
@@ -148,3 +148,41 @@ def verify_observation(attempt: RecoveryAttempt, job: Job, raw: dict, phase: str
         raise
     except (ValueError, TypeError, KeyError, AttributeError):
         raise OutcomeConflict("Invalid or missing authoritative simulated evidence") from None
+
+
+class SimulationSchedule(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    source: Literal["local_simulator_schedule_v1"]
+    attempt_id: UUID
+    initiated_at: AwareDatetime
+    ready_at: AwareDatetime | None
+
+
+def simulation_schedule(attempt_id: UUID, authorized_at: str, *, job_id: UUID | None = None) -> dict:
+    """Persist availability once; elapsed time never determines the outcome facts."""
+    from app.config import SimulatorSettings
+
+    settings = SimulatorSettings()
+    initiated = datetime.fromisoformat(authorized_at)
+    held_demo = job_id == UUID("00000000-0000-4000-8000-000000000005")
+    ready = initiated + timedelta(seconds=settings.completion_delay_seconds) if settings.auto_complete and not held_demo else None
+    return SimulationSchedule(source="local_simulator_schedule_v1", attempt_id=attempt_id,
+                              initiated_at=initiated, ready_at=ready).model_dump(mode="json")
+
+
+def available_phase(attempt: RecoveryAttempt, now: datetime) -> Literal["running", "completed"]:
+    """Release an already-defined fixture result; unknown/legacy availability stays running."""
+    raw = attempt.authorization_evidence.get("simulation_schedule")
+    if raw is None:
+        return "running"
+    try:
+        schedule = SimulationSchedule.model_validate_json(json.dumps(raw))
+        authorized = datetime.fromisoformat(attempt.authorization_evidence["authorized_at"])
+        if (schedule.attempt_id != attempt.id or schedule.initiated_at != authorized
+                or (schedule.ready_at is not None and schedule.ready_at < authorized)):
+            raise OutcomeConflict("Invalid simulated availability binding or chronology")
+        return "completed" if schedule.ready_at is not None and now >= schedule.ready_at else "running"
+    except OutcomeConflict:
+        raise
+    except (ValueError, TypeError, KeyError):
+        raise OutcomeConflict("Invalid simulated availability schedule") from None

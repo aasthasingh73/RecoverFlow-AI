@@ -1,3 +1,15 @@
+x-application: &application
+  image: recoverflow-ai:local
+  build: .
+  profiles: [app]
+  env_file: ${APP_ENV_FILE:-.env}
+  environment:
+    DATABASE_HOST: postgres
+    DATABASE_PORT: "5432"
+    REINVESTIGATION_MODE: ${REINVESTIGATION_MODE:-mock}
+  volumes:
+    - model_cache:/opt/recoverflow/.cache
+
 services:
   postgres:
     image: postgres:16
@@ -15,5 +27,36 @@ services:
       timeout: 5s
       retries: 15
 
+  init:
+    <<: *application
+    command: [python, -m, app.cli, bootstrap]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    <<: *application
+    ports:
+      - "127.0.0.1:${API_PORT:-8000}:8000"
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    stop_grace_period: 30s
+
+  worker:
+    <<: *application
+    command: [python, -m, app.worker]
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    stop_grace_period: 210s
+
 volumes:
   postgres_data:
+  model_cache:
