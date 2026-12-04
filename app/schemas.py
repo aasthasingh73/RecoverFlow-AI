@@ -4,7 +4,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict
 
-from app.models import InvestigationStatus, JobStatus, RecoveryOutcome
+from app.models import InvestigationStatus, JobStatus, RecoveryOutcome, RecoveryState
 
 
 class InvestigationCreate(BaseModel):
@@ -46,6 +46,7 @@ class InvestigationRead(BaseModel):
     id: UUID
     job_id: UUID
     status: InvestigationStatus
+    recovery_state: RecoveryState | None
     findings: list[dict[str, Any]]
     final_report: dict[str, Any] | None
     recovery_attempts: list[RecoveryAttemptRead]

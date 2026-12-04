@@ -1,0 +1,8 @@
+{
+  "id": "synthetic-retry-b", "version": 1,
+  "job_id": "00000000-0000-4000-8000-000000000002",
+  "scheduler_status": "failed", "exit_code": 1,
+  "input_record_count": 100, "output_record_count": null,
+  "input_checksum": "synthetic-input-b-100", "output_checksum": null,
+  "checksum_valid": false, "error_code": "STORAGE_UNAVAILABLE"
+}

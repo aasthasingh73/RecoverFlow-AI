@@ -11,6 +11,10 @@ from app.config import Settings
 from app.database import get_session, make_engine
 from app.models import Investigation, Job, JobStatus
 from app.schemas import InvestigationCreate, InvestigationRead, JobRead
+from app.recovery import RecoveryResult, initiate_recovery
+from app.outcomes import OutcomeRequest, OutcomeResult, process_outcome, finalize_failed_recovery
+from app.reinvestigation import reinvestigate
+from app.simulator import OutcomeConflict
 
 SessionDep = Annotated[Session, Depends(get_session)]
 
@@ -28,6 +32,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             engine.dispose()
 
     application = FastAPI(title=settings.app_name, version="0.1.0", lifespan=lifespan)
+
+    application.state.reinvestigator = reinvestigate
 
     @application.get("/health")
     def health(session: SessionDep, response: Response) -> dict[str, str]:
@@ -70,5 +76,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if investigation is None:
             raise HTTPException(status_code=404, detail="Investigation not found")
         return investigation
+
+    @application.post("/investigations/{investigation_id}/recovery", response_model=RecoveryResult)
+    def request_recovery(investigation_id: UUID, session: SessionDep) -> RecoveryResult:
+        try:
+            return initiate_recovery(investigation_id, session=session)
+        except LookupError:
+            raise HTTPException(status_code=404, detail="Investigation not found") from None
+
+    @application.post("/investigations/{investigation_id}/outcome", response_model=OutcomeResult)
+    def request_outcome(investigation_id: UUID, payload: OutcomeRequest, session: SessionDep) -> OutcomeResult:
+        try:
+            return process_outcome(investigation_id, payload, session=session,
+                                   investigator=application.state.reinvestigator)
+        except LookupError:
+            raise HTTPException(status_code=404, detail="Investigation or attempt not found") from None
+        except OutcomeConflict as error:
+            raise HTTPException(status_code=409, detail=str(error)) from None
+
+    @application.post("/investigations/{investigation_id}/recovery/{attempt_id}/finalize", response_model=OutcomeResult)
+    def finalize_failure(investigation_id: UUID, attempt_id: UUID, session: SessionDep) -> OutcomeResult:
+        try:
+            return finalize_failed_recovery(investigation_id, attempt_id, session=session)
+        except LookupError:
+            raise HTTPException(status_code=404, detail="Investigation or attempt not found") from None
+        except OutcomeConflict as error:
+            raise HTTPException(status_code=409, detail=str(error)) from None
 
     return application

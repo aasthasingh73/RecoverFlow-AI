@@ -24,6 +24,13 @@ class InvestigationStatus(str, Enum):
     ESCALATED = "escalated"
 
 
+class RecoveryState(str, Enum):
+    AWAITING_RETRY_RESULT = "AWAITING_RETRY_RESULT"
+    RECOVERED = "RECOVERED"
+    RECOVERY_FAILED = "RECOVERY_FAILED"
+    ESCALATED = "ESCALATED"
+
+
 class RecoveryOutcome(str, Enum):
     PENDING = "pending"
     SUCCEEDED = "succeeded"
@@ -64,7 +71,6 @@ class Investigation(Base):
         enum_type(InvestigationStatus, "investigation_status"), default=InvestigationStatus.PENDING,
     )
     findings: Mapped[list[dict[str, Any]]] = mapped_column(JSON_DOCUMENT, default=list)
-    # Reserved for a future evidence-backed report; no report is generated in Task 1.
     final_report: Mapped[dict[str, Any] | None] = mapped_column(JSON_DOCUMENT, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
@@ -73,6 +79,20 @@ class Investigation(Base):
     recovery_attempts: Mapped[list["RecoveryAttempt"]] = relationship(
         back_populates="investigation", order_by="RecoveryAttempt.created_at",
     )
+
+    @property
+    def recovery_state(self) -> RecoveryState | None:
+        for finding in reversed(self.findings):
+            if finding.get("type") == "recovery_lifecycle":
+                return RecoveryState(finding["state"])
+        if self.status == InvestigationStatus.RECOVERED:
+            return RecoveryState.RECOVERED
+        if self.status == InvestigationStatus.ESCALATED:
+            return RecoveryState.ESCALATED
+        # Compatibility for already initiated Task 3 attempts, without data migration.
+        if any(a.outcome == RecoveryOutcome.PENDING for a in self.recovery_attempts):
+            return RecoveryState.AWAITING_RETRY_RESULT
+        return None
 
 
 class RecoveryAttempt(Base):

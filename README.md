@@ -419,3 +419,154 @@ embedding tokens and $0 provider cost. Earlier compatibility attempts were rejec
 for skipped evidence tools or batched calls and saved no findings. Required serial
 tool offering resolved those failures without increasing the six-call limit.
 Credentials were loaded from the ignored local environment and never logged.
+
+## Task 3: explicit deterministic recovery simulation
+
+Task 2 investigation remains read-only. After saving preliminary findings for an
+existing investigation, explicitly request authorization and simulated initiation:
+
+```sh
+curl -X POST http://127.0.0.1:8000/investigations/INVESTIGATION_UUID/recovery
+```
+
+The new endpoint takes no body. It returns `authorization` with `decision`
+(`AUTHORIZED` or `REJECTED`), `reason` and `evidence`, plus `attempt_id`,
+`initiated` and `repeated`. A policy rejection returns HTTP 200 with `REJECTED`;
+a missing investigation returns 404. Existing endpoint meanings are unchanged.
+No LLM tool can call the executor, and investigation completion never starts recovery.
+
+The validator loads the exact proposed runbook ID/version and permitted action,
+compares saved metadata and cited evidence with current database state, and evaluates
+each equality precondition with strict value types. It independently reads structured
+job logs to establish input validation, stale lock ownership, zero active workers and
+the matching failure episode. Missing, duplicate, contradictory, malformed or stale
+evidence rejects authorization. Freshness means an unchanged saved job snapshot
+and an unambiguous ordered failure episode; fixture dates are historical, so no
+wall-clock age inference is made. An empty model log search can pass only when this
+independent database retrieval establishes all required log facts. The attempt count
+comes from all recovery attempts across every investigation of the job. Model prose,
+claims about prior attempts, semantic similarity and fixture expected outcomes never
+authorize execution.
+
+Only `cleanup_workspace_and_retry` is implemented. No existing runbook permits
+cancellation. The simulation records workspace cleanup and one initiated retry in
+the existing recovery-attempt table and appends a job log. It makes no filesystem
+changes or scheduler calls. The job becomes `pending`; the attempt remains `pending`,
+with no completion timestamp or verification results. Investigation status and final
+report remain unchanged. This records initiation, **not successful recovery**.
+
+The recovery service requires a fresh dedicated SQLAlchemy session and owns its
+transaction. PostgreSQL locks the investigation and job rows before validation;
+SQLite takes a write reservation with `BEGIN IMMEDIATE` before reading. The job
+lock serializes requests even across separate investigations. Authorization,
+attempt insertion, audit findings and simulated state changes commit atomically.
+An insertion failure rolls everything back. The investigation UUID is the stable
+request identity: repeating it returns its original attempt without another action.
+Another investigation for that job cannot bypass the one-attempt limit. These
+invariants apply to the application service; direct administrative SQL writes must
+respect the same locking protocol. No schema migration is required.
+
+Read authorization evidence and pending attempts through the existing
+`GET /investigations/{id}` endpoint. Rejections are preserved in investigation
+findings and leave the job unchanged. Approved attempts preserve the complete
+runbook, job snapshot, independently verified log proof, attempt count and simulated
+step history for subsequent verification.
+
+Task 3 stops at initiation. Task 4 below adds explicit outcome verification,
+bounded reinvestigation and final reporting. Background work and polling remain
+outside the implementation.
+
+Tests use the existing SQLite/PostgreSQL test harness. Concurrency tests use
+independent connections (a file-backed database on SQLite), covering both repeated
+requests and separate investigations for the same job. Enable the cached MiniLM
+integration checks with `RUN_LOCAL_EMBEDDING_TESTS=1 HF_HUB_OFFLINE=1
+TRANSFORMERS_OFFLINE=1` when running either suite.
+
+## Task 4: simulated outcomes, bounded reinvestigation and final reports
+
+After explicit recovery initiation, the job and attempt remain pending. Advance
+and inspect the **local simulator** through the application service:
+
+```sh
+# Report a still-running simulated retry; this never marks it failed.
+curl -X POST http://127.0.0.1:8000/investigations/INVESTIGATION_UUID/outcome \
+  -H 'Content-Type: application/json' \
+  -d '{"attempt_id":"ATTEMPT_UUID","phase":"running"}'
+
+# Explicitly advance the local simulator to its versioned completion result.
+curl -X POST http://127.0.0.1:8000/investigations/INVESTIGATION_UUID/outcome \
+  -H 'Content-Type: application/json' \
+  -d '{"attempt_id":"ATTEMPT_UUID","phase":"completed"}'
+```
+
+This is an explicit simulation command, not an external callback receiver. Clients
+cannot supply status, exit codes, record counts, checksums or a success assertion;
+extra request fields are rejected. A future worker can call `process_outcome` with
+the same fresh-session contract. No polling worker or real scheduler is present.
+
+The server reads versioned scheduler result fixtures in `app/data/retry_results/`.
+Scenario A completes successfully with matching input/output record counts and
+checksums; B completes with a nonzero exit code and `STORAGE_UNAVAILABLE`.
+The simulator is separate from the LLM and does not use incident
+`expected_resolution` values. Unknown jobs or modified original fixture snapshots
+have no inferred scheduler outcome. Supporting more jobs requires authoritative
+simulator fixtures or a future scheduler adapter.
+
+Verification checks source identity/version/content digest, attempt and job binding,
+observation timestamps, unchanged database job evidence, scheduler completion and
+exit code. Successful completion also requires matching record counts and checksum
+values with an explicit valid-checksum assertion. A running result stays pending;
+a completed scheduler run with failed output verification is a failed recovery.
+Invalid, contradictory or stale evidence returns HTTP 409 and rolls back all changes;
+a missing investigation/attempt returns 404. Repeated observations are idempotent.
+Running observations after completion and changed source fixtures are rejected.
+
+`GET /investigations/{id}` now includes `recovery_state`:
+
+- `AWAITING_RETRY_RESULT`: initiated or running; no final report yet.
+- `RECOVERED`: independently verified success; job and attempt succeeded.
+- `RECOVERY_FAILED`: verified terminal failure with reinvestigation pending/in progress.
+- `ESCALATED`: authorization rejected, or failed recovery reported after reinvestigation.
+
+These values are persisted as lifecycle findings and exposed through a property.
+Existing database status enums, tables and constraints are unchanged. Original Task 3
+pending attempts expose `AWAITING_RETRY_RESULT` without a migration or reseeding.
+Existing rejection records acquire a final report when recovery is explicitly
+requested again; historical reports are not rewritten at startup.
+
+On terminal failure, the service atomically records failed job/attempt state,
+verification evidence, new synthetic logs and a durable reinvestigation claim.
+It then calls the existing Nemotron/OpenRouter investigator with local MiniLM,
+outside database write locks. Context includes original findings, authorization,
+failed action, verified result, new logs and the exhausted automated retry budget.
+One investigator invocation is allowed, using its existing bounded tool protocol.
+The agent remains read-only; any retry suggestion is supplementary text and cannot
+cause execution. Configuration/provider/validation failures produce a sanitized,
+deterministic fallback escalation. Duplicate processing never invokes it again.
+Concurrent duplicates may observe `RECOVERY_FAILED` until the original caller
+finishes; subsequent reads expose the final escalation report.
+
+If a process dies after claiming reinvestigation, at-most-once invocation deliberately
+takes precedence over automatically retrying the provider. Finish reporting explicitly:
+
+```sh
+curl -X POST http://127.0.0.1:8000/investigations/INVESTIGATION_UUID/recovery/ATTEMPT_UUID/finalize
+```
+
+This endpoint requires a verified failed attempt, creates a deterministic fallback
+escalation, and never calls the model. Repeated finalization is idempotent. Calling it
+while an agent is still in progress chooses fallback reporting; the eventual agent
+response cannot overwrite the already persisted final report.
+
+Final reports include identifiers, initial diagnosis, original failure, proposed action,
+exact runbook reference, authorization and reason, recovery history, completion and
+verification evidence, optional reinvestigation findings, final status and next steps.
+Authorization rejection now closes the investigation as escalated, writes a report,
+and changes neither the job nor executed-attempt history. The same rejection request
+returns the persisted decision. All Task 3 job-wide retry-limit checks remain intact.
+
+Validation distinguishes deterministic simulation from model behavior: the outcome
+fixtures and database transitions run end to end; reinvestigation tests use scripted
+or failing providers, including the existing investigator's actual tool loop.
+Cached real MiniLM inference checks remain enabled in the full-suite verification.
+No live OpenRouter/Nemotron call was made as part of Task 4 verification.
